@@ -33,7 +33,8 @@ from datetime import UTC, datetime
 
 from argus.client.sct.client import ArgusSCTClient
 from argus.client.types import CostItem
-from sdcm.utils.cloud_catalog.cost import InstanceRate, RunCostEstimate
+from sdcm.utils.cloud_catalog.cost import InstanceRate, RunCostEstimate, get_hourly_rate
+from sdcm.utils.instance_facts import InstanceFacts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -99,6 +100,62 @@ def rate_from_tags(tags: dict[str, str] | None) -> tuple[float, str | None] | No
     return price, (tags or {}).get(PRICING_TIER_TAG) or None
 
 
+#: `(name, tags, launch_time, facts)`: what the cost report of one instance takes.
+InstanceCostEntry = tuple[str, dict[str, str] | None, datetime | str | None, InstanceFacts | None]
+
+
+def aws_cost_item_name(tags: dict[str, str] | None, instance_id: str) -> str:
+    """The name of the cost item of an EC2 instance.
+
+    An SCT node has a `NodeType` tag and a name unique in its run, which its own cost report uses.
+    An instance without `NodeType` is not an SCT node and its name is not unique: all the EKS
+    workers of a run are named `SCT`. Argus keys cost items by name, so such an instance is named
+    after its instance id too, or each worker's cost would replace the one before.
+    """
+    tags = tags or {}
+    name = tags.get("Name")
+    if not name:
+        return instance_id
+    if tags.get("NodeType"):
+        return name
+    return f"{name} ({instance_id})"
+
+
+#: The known hourly rates this process has looked up, by cloud, region, type and lifecycle.
+KNOWN_RATES: dict[tuple[str, str, str, bool], InstanceRate] = {}
+
+
+def cached_hourly_rate(cloud: str, region: str, instance_type: str, is_spot: bool) -> InstanceRate:
+    """`get_hourly_rate`, looked up once per process for each type, region and lifecycle.
+
+    A cleanup terminates its instances one at a time, often many of one type, and a spot
+    lookup on AWS is a live API call. Only a known rate is kept: `get_hourly_rate` answers
+    unknown on any failure, such as throttling, and the next instance must ask again rather
+    than go unpriced. Never raises, as `get_hourly_rate` never does.
+    """
+    key = (cloud, region, instance_type, is_spot)
+    if (rate := KNOWN_RATES.get(key)) is not None:
+        return rate
+    rate = get_hourly_rate(cloud, region, instance_type, is_spot=is_spot)
+    if rate.known:
+        KNOWN_RATES[key] = rate
+    return rate
+
+
+def rate_from_facts(facts: InstanceFacts | None) -> tuple[float, str] | None:
+    """The hourly price and pricing tier of an instance, from what the cloud says about it.
+
+    For an instance with no price tag: one provisioned in a separate stage, or one whose node never
+    got as far as tagging it. None when the facts are missing or the type has no known price.
+    """
+    if facts is None or not facts.instance_type or not facts.region:
+        return None
+    rate = cached_hourly_rate(facts.cloud, facts.region, facts.instance_type, facts.is_spot)
+    if not rate.known or rate.price_per_hour <= 0:
+        return None
+    return rate.price_per_hour, SPOT if facts.is_spot else ON_DEMAND
+
+
 def cost_category(node_type: str | None) -> str:
     """Argus cost category for an SCT node type, as carried by the `NodeType` tag or the node."""
     node_type = (node_type or "").lower()
@@ -143,17 +200,23 @@ def instance_cost_item(  # noqa: PLR0913
 
 
 def cost_item_from_tags(
-    name: str, tags: dict[str, str] | None, started_at: datetime | str | None, leaked: bool
+    name: str,
+    tags: dict[str, str] | None,
+    started_at: datetime | str | None,
+    leaked: bool,
+    facts: InstanceFacts | None = None,
 ) -> CostItem | None:
-    """Cost of an instance terminated by cleanup, priced from the tags written when it was created.
+    """Cost of an instance terminated by cleanup, priced from its tags, else from its facts.
 
-    Cleanup sees only the live cloud instance, so the price must already be on it. An instance
-    created before price tags existed, or one that could not be priced, yields None.
-    `started_at` is the cloud's launch time; GCE gives it as an ISO-8601 string, empty when unset.
+    Cleanup sees only the live cloud instance. The price tag written when the node was set up
+    comes first. An instance without one - provisioned in a separate stage, or whose node failed
+    before tagging it - is priced from its type, region and lifecycle, when `facts` gives them.
+    None when neither prices it. `started_at` is the cloud's launch time; GCE gives it as an
+    ISO-8601 string, empty when unset.
     """
     if isinstance(started_at, str):
         started_at = datetime.fromisoformat(started_at) if started_at else None
-    rate = rate_from_tags(tags)
+    rate = rate_from_tags(tags) or rate_from_facts(facts)
     if rate is None or started_at is None:
         return None
     price, tier = rate
@@ -190,18 +253,20 @@ def report_cost_items(client: ArgusSCTClient, items: list[CostItem | None]) -> b
 
 def report_costs_from_tags(
     client: ArgusSCTClient,
-    instances: Iterable[tuple[str, dict[str, str] | None, datetime | str | None]],
+    instances: Iterable[InstanceCostEntry],
     leaked: bool,
 ) -> bool:
-    """Price instances cleanup is terminating from their tags, and send their final cost.
+    """Price instances cleanup is terminating from their tags or facts, and send their final cost.
 
-    Takes `(name, tags, launch_time)` per instance. `leaked` is for the scheduled cloud sweep,
+    Takes `(name, tags, launch_time, facts)` per instance; see `cost_item_from_tags`. `leaked` is for the scheduled cloud sweep,
     which only reaches what a test failed to clean up; a job's own cleanup stage is the normal
     end of a run's resources and reports them as not leaked. Never raises: this runs in the
     middle of deleting cloud resources, and a cost report must never stop a deletion.
     """
     try:
-        items = [cost_item_from_tags(name, tags, started_at, leaked) for name, tags, started_at in instances]
+        items = [
+            cost_item_from_tags(name, tags, started_at, leaked, facts) for name, tags, started_at, facts in instances
+        ]
     except Exception:  # noqa: BLE001
         LOGGER.warning("Could not price instances for Argus", exc_info=True)
         return False

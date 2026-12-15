@@ -33,6 +33,7 @@ from sdcm.cluster import _DOCKER_HOST_CHECKS
 from sdcm.keystore import KeyStore, SSHKey
 from sdcm.remote import RemoteCmdRunnerBase
 from sdcm.test_config import TestConfig
+from sdcm.utils import cost_reporting
 from sdcm.utils.issues import GithubIssueRetriever, JiraIssueRetriever
 from sdcm.utils.metaclasses import Singleton
 from unit_tests.lib.fake_remoter import FakeRemoter
@@ -126,6 +127,17 @@ def restore_logging_config():
         logger.setLevel(level)
         logger.propagate = propagate
         logger.disabled = disabled
+
+
+@pytest.fixture(autouse=True)
+def clear_known_rates():
+    """Clear the process-wide rate cache of `sdcm.utils.cost_reporting` around every unit test.
+
+    A rate left in it is a cache hit, so a later test's mock of `get_hourly_rate` is never called.
+    """
+    cost_reporting.KNOWN_RATES.clear()
+    yield
+    cost_reporting.KNOWN_RATES.clear()
 
 
 @pytest.fixture(autouse=True)

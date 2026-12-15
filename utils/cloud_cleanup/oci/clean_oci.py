@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import oci
 
 from sdcm.provision.oci.constants import TAG_NAMESPACE
+from sdcm.utils.instance_facts import oci_instance_facts
 from sdcm.utils.log import setup_stdout_logger
 from sdcm.utils.oci_utils import (
     SUPPORTED_REGIONS,
@@ -90,6 +91,7 @@ def clean_oci_instances(default_keep_hours: int, dry_run: bool = False) -> None:
                     "terminate",
                     tags if alive else None,
                     instance.time_created,
+                    oci_instance_facts(region, instance),
                 )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error("Failed to terminate OCI instance %s: %s", instance.display_name, exc)
@@ -107,7 +109,12 @@ def clean_oci_instances(default_keep_hours: int, dry_run: bool = False) -> None:
             try:
                 compute_client.instance_action(instance.id, "STOP")
                 update_argus_resource_status(
-                    tags.get("TestId", ""), instance.display_name, "stop", tags, instance.time_created
+                    tags.get("TestId", ""),
+                    instance.display_name,
+                    "stop",
+                    tags,
+                    instance.time_created,
+                    oci_instance_facts(region, instance),
                 )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error("Failed to stop OCI instance %s: %s", instance.display_name, exc)

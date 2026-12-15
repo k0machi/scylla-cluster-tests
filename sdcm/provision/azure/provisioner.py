@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Dict, List
 
 from azure.core.exceptions import ResourceNotFoundError
-from azure.mgmt.compute.models import VirtualMachine, VirtualMachinePriorityTypes
+from azure.mgmt.compute.models import VirtualMachine
 from azure.mgmt.network.models import NetworkInterface, PublicIPAddress
 from azure.mgmt.resource.resources.models import ResourceGroup
 from invoke import Result
@@ -50,6 +50,7 @@ from sdcm.provision.security import ScyllaOpenPorts
 from sdcm.sct_events import Severity
 from sdcm.sct_events.system import InstanceProvisionStuckEvent
 from sdcm.utils.azure_utils import AzureService, max_network_interfaces
+from sdcm.utils.instance_facts import azure_is_spot
 
 LOGGER = logging.getLogger(__name__)
 
@@ -492,12 +493,4 @@ class AzureProvisioner(Provisioner):
 
     @staticmethod
     def _get_pricing_model(v_m: VirtualMachine) -> PricingModel:
-        try:
-            priority = VirtualMachinePriorityTypes(v_m.priority)
-        except ValueError:
-            priority = VirtualMachinePriorityTypes.REGULAR
-        if priority is VirtualMachinePriorityTypes.REGULAR:
-            pricing_model = PricingModel.ON_DEMAND
-        else:
-            pricing_model = PricingModel.SPOT
-        return pricing_model
+        return PricingModel.SPOT if azure_is_spot(v_m.priority) else PricingModel.ON_DEMAND

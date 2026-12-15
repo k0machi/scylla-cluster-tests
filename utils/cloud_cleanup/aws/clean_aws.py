@@ -11,6 +11,8 @@ import boto3
 import pytz
 from botocore.config import Config
 
+from sdcm.utils.cost_reporting import aws_cost_item_name
+from sdcm.utils.instance_facts import aws_resource_facts
 from utils.cloud_cleanup import update_argus_resource_status
 
 BOTO3_TIMEOUT_CONFIG = Config(connect_timeout=10, read_timeout=30, retries={"max_attempts": 2})
@@ -107,7 +109,15 @@ def stop_instance(instance):
         if not DRY_RUN:
             instance.create_tags(Tags=[{"Key": "keep_alive_action", "Value": "stop"}])
             instance.stop()
-            update_argus_resource_status(test_id, name, "terminate", _tags(instance), instance.launch_time)
+            update_argus_resource_status(
+                test_id,
+                name,
+                "terminate",
+                _tags(instance),
+                instance.launch_time,
+                aws_resource_facts(instance),
+                cost_name=aws_cost_item_name(_tags(instance), instance.id),
+            )
     except Exception as exc:  # noqa: BLE001
         eprint("stop instance %s error: %s" % (instance.id, str(exc)))
 
@@ -128,7 +138,15 @@ def terminate_instance(instance):
         if not DRY_RUN:
             instance.create_tags(Tags=[{"Key": "keep_alive_action", "Value": "terminate"}])
             instance.terminate()
-            update_argus_resource_status(test_id, name, "terminate", _tags(instance), instance.launch_time)
+            update_argus_resource_status(
+                test_id,
+                name,
+                "terminate",
+                _tags(instance),
+                instance.launch_time,
+                aws_resource_facts(instance),
+                cost_name=aws_cost_item_name(_tags(instance), instance.id),
+            )
     except Exception as exc:  # noqa: BLE001
         eprint("terminate instance %s error: %s" % (instance.id, str(exc)))
 

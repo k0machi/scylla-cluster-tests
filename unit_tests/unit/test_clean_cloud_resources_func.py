@@ -11,18 +11,25 @@
 #
 # Copyright (c) 2020 ScyllaDB
 
+from datetime import UTC, datetime
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
+from google.cloud import compute_v1
+from oci.core.models import Instance as OciInstance
+from oci.core.models import InstanceShapeConfig
 
 from sdcm.provision.aws.constants import EC2_FLEET_LAUNCH_TEMPLATE_PREFIX
+from sdcm.provision.provisioner import PricingModel, VmInstance
 from sdcm.sct_config import SCTConfiguration
 from sdcm.utils import resources_cleanup
+from sdcm.utils.instance_facts import InstanceFacts
 from sdcm.utils.resources_cleanup import (
     clean_cloud_resources,
     clean_clusters_gke,
     clean_elastic_ips_aws,
     clean_instances_aws,
+    clean_instances_azure,
     clean_instances_gce,
     clean_instances_oci,
     clean_launch_templates_aws,
@@ -599,6 +606,149 @@ def test_clean_instances_oci_prices_only_instances_it_terminates(oci_instance, s
     ):
         clean_instances_oci({"TestId": "1111"})
     assert report_costs.called is reported
+
+
+LAUNCHED_AT = datetime(2026, 12, 15, 8, 0, tzinfo=UTC)
+
+
+@pytest.fixture(name="cleanup_argus")
+def fixture_cleanup_argus():
+    """Patch the Argus side of instance cleanup; yield the mocked report_costs_from_tags and Argus client."""
+    argus_client = MagicMock()
+    with (
+        patch.object(resources_cleanup, "init_argus_client", return_value=argus_client),
+        patch.object(resources_cleanup, "terminate_resource_in_argus"),
+        patch.object(resources_cleanup, "report_costs_from_tags") as report_costs,
+    ):
+        yield report_costs, argus_client
+
+
+@pytest.mark.parametrize(
+    "tags,cost_name",
+    [
+        pytest.param({"Name": "db-1", "NodeType": "scylla-db"}, "db-1", id="sct-node"),
+        pytest.param({"Name": "SCT"}, "SCT (i-1111)", id="eks-worker"),
+    ],
+)
+def test_clean_instances_aws_prices_an_instance_from_its_facts(cleanup_argus, tags, cost_name):
+    """The AWS cleanup passes each instance's type and lifecycle, so an untagged instance can be priced.
+
+    An instance that is not an SCT node, such as an EKS worker, is named after its instance id too.
+    """
+    report_costs, argus_client = cleanup_argus
+    instance = {
+        "InstanceId": "i-1111",
+        "InstanceType": "i4i.large",
+        "InstanceLifecycle": "spot",
+        "LaunchTime": LAUNCHED_AT,
+        "State": {"Name": "running"},
+        "Tags": [{"Key": key, "Value": value} for key, value in tags.items()],
+    }
+    with (
+        patch("boto3.client"),
+        patch.object(resources_cleanup, "list_instances_aws", return_value={"eu-north-1": [instance]}),
+    ):
+        clean_instances_aws({"TestId": "1111"})
+    report_costs.assert_called_once_with(
+        argus_client,
+        [(cost_name, tags, LAUNCHED_AT, InstanceFacts("aws", "eu-north-1", "i4i.large", True))],
+        leaked=False,
+    )
+
+
+def test_clean_instances_gce_prices_an_instance_from_its_facts(cleanup_argus):
+    """The GCE cleanup passes each instance's machine type, region and provisioning model."""
+    report_costs, argus_client = cleanup_argus
+    instance = compute_v1.Instance(
+        name="db-1",
+        zone="https://www.googleapis.com/compute/v1/projects/p/zones/us-east1-b",
+        machine_type="https://www.googleapis.com/compute/v1/projects/p/zones/us-east1-b/machineTypes/n2-highmem-8",
+        scheduling=compute_v1.Scheduling(provisioning_model="SPOT"),
+        labels={"testid": "1111"},
+        creation_timestamp="2026-12-15T00:00:00.000-08:00",
+    )
+    with (
+        patch.object(resources_cleanup, "list_instances_gce", return_value=[instance]),
+        patch.object(
+            resources_cleanup, "get_gce_compute_instances_client", return_value=(MagicMock(), {"project_id": "p"})
+        ),
+    ):
+        clean_instances_gce({"TestId": "1111"})
+    report_costs.assert_called_once_with(
+        argus_client,
+        [
+            (
+                "db-1",
+                {"testid": "1111"},
+                "2026-12-15T00:00:00.000-08:00",
+                InstanceFacts("gce", "us-east1", "n2-highmem-8", True),
+            )
+        ],
+        leaked=False,
+    )
+
+
+def test_clean_instances_oci_prices_an_instance_from_its_facts(cleanup_argus):
+    """The OCI cleanup passes each instance's shape, with the OCPU count of a Flex shape, and its region."""
+    report_costs, argus_client = cleanup_argus
+    tags = {"TestId": "1111", "NodeType": "scylla-db", "keep_action": "terminate"}
+    instance = OciInstance(
+        id="ocid1.instance.oc1..example",
+        display_name="db-1",
+        region="us-ashburn-1",
+        lifecycle_state="RUNNING",
+        shape="VM.Standard.E5.Flex",
+        shape_config=InstanceShapeConfig(ocpus=4.0),
+        defined_tags={"sct": tags},
+        time_created=LAUNCHED_AT,
+    )
+    with (
+        patch.object(resources_cleanup, "list_instances_oci", return_value=[instance]),
+        patch.object(resources_cleanup, "OciService"),
+    ):
+        clean_instances_oci({"TestId": "1111"})
+    report_costs.assert_called_once_with(
+        argus_client,
+        [("db-1", tags, LAUNCHED_AT, InstanceFacts("oci", "us-ashburn-1", "VM.Standard.E5.Flex:4", False))],
+        leaked=False,
+    )
+
+
+def azure_vm(name: str, test_id: str) -> VmInstance:
+    """A spot Azure VmInstance of the given test, as the provisioner lists it."""
+    return VmInstance(
+        name=name,
+        region="eastus",
+        user_name="scyllaadm",
+        ssh_key_name="key",
+        public_ip_address=None,
+        private_ip_address="10.0.0.1",
+        tags={"TestId": test_id},
+        pricing_model=PricingModel.SPOT,
+        image="image",
+        creation_time=LAUNCHED_AT,
+        instance_type="Standard_L8s_v3",
+        _provisioner=MagicMock(),
+    )
+
+
+@pytest.mark.parametrize(
+    "other_test_id",
+    [pytest.param(None, id="whole-resource-group"), pytest.param("2222", id="some-instances")],
+)
+def test_clean_instances_azure_prices_an_instance_from_its_facts(cleanup_argus, other_test_id):
+    """Both Azure cleanup paths pass each cleaned instance's size, region and pricing model."""
+    report_costs, argus_client = cleanup_argus
+    instances = [azure_vm("db-1", "1111")] + ([azure_vm("db-2", other_test_id)] if other_test_id else [])
+    provisioner = MagicMock()
+    provisioner.list_instances.return_value = instances
+    with patch.object(resources_cleanup.AzureProvisioner, "discover_regions", return_value=[provisioner]):
+        clean_instances_azure({"TestId": "1111"})
+    report_costs.assert_called_once_with(
+        argus_client,
+        [("db-1", {"TestId": "1111"}, LAUNCHED_AT, InstanceFacts("azure", "eastus", "Standard_L8s_v3", True))],
+        leaked=False,
+    )
 
 
 def test_unattached_cleanup_keeps_the_builder_security_group():

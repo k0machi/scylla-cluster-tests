@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from sdcm.utils.azure_utils import AzureService
+from sdcm.utils.instance_facts import azure_vm_facts
 from sdcm.utils.log import setup_stdout_logger
 from utils.cloud_cleanup import DEFAULT_KEEP_HOURS, get_keep_hours_from_tags, should_keep, update_argus_resource_status
 
@@ -78,7 +79,9 @@ def get_keep_action(v_m) -> Callable:
     return keep_action
 
 
-def delete_virtual_machine(resource_group_name, vm_name, test_id, dry_run=False, tags=None, launch_time=None):
+def delete_virtual_machine(  # noqa: PLR0913
+    resource_group_name, vm_name, test_id, dry_run=False, tags=None, launch_time=None, facts=None
+):
     if dry_run:
         LOGGER.info("[DRY RUN] Would delete VM: %s in resource group: %s", vm_name, resource_group_name)
     else:
@@ -91,11 +94,13 @@ def delete_virtual_machine(resource_group_name, vm_name, test_id, dry_run=False,
             )
             return
         update_argus_resource_status(
-            test_id=test_id, resource_name=vm_name, action="terminate", tags=tags, launch_time=launch_time
+            test_id=test_id, resource_name=vm_name, action="terminate", tags=tags, launch_time=launch_time, facts=facts
         )
 
 
-def stop_virtual_machine(resource_group_name, vm_name, test_id, dry_run=False, tags=None, launch_time=None):
+def stop_virtual_machine(  # noqa: PLR0913
+    resource_group_name, vm_name, test_id, dry_run=False, tags=None, launch_time=None, facts=None
+):
     if dry_run:
         LOGGER.info("[DRY RUN] Would stop VM: %s in resource group: %s", vm_name, resource_group_name)
     else:
@@ -108,19 +113,22 @@ def stop_virtual_machine(resource_group_name, vm_name, test_id, dry_run=False, t
             )
             return
         update_argus_resource_status(
-            test_id=test_id, resource_name=vm_name, action="stop", tags=tags, launch_time=launch_time
+            test_id=test_id, resource_name=vm_name, action="stop", tags=tags, launch_time=launch_time, facts=facts
         )
 
 
-def delete_resource_group(resource_group_name, dry_run=False):
+def delete_resource_group(resource_group_name, dry_run=False) -> bool:
+    """Request the deletion of a resource group. Returns whether the request was sent and accepted."""
     if dry_run:
         LOGGER.info("[DRY RUN] Would delete resource group: %s", resource_group_name)
-    else:
-        LOGGER.info("Deleting resource group: %s", resource_group_name)
-        try:
-            azure_service.resource.resource_groups.begin_delete(resource_group_name)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.info("Failed to delete resource group: %s with exception: %s", resource_group_name, exc)
+        return False
+    LOGGER.info("Deleting resource group: %s", resource_group_name)
+    try:
+        azure_service.resource.resource_groups.begin_delete(resource_group_name)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.info("Failed to delete resource group: %s with exception: %s", resource_group_name, exc)
+        return False
+    return True
 
 
 def resource_name(resource_id):
@@ -193,20 +201,39 @@ def clean_azure_instances(dry_run=False):
                 LOGGER.info("Keeping VM: %s in resource group: %s", v_m.name, resource_group.name)
                 clean_group = False  # skip cleaning group if there's at least one VM to keep
             elif get_keep_action(v_m) == "terminate":
-                vms_to_process.append((delete_virtual_machine, v_m.name, test_id, v_m.tags or {}, vm_creation_time))
+                vms_to_process.append(
+                    (delete_virtual_machine, v_m.name, test_id, v_m.tags or {}, vm_creation_time, azure_vm_facts(v_m))
+                )
             else:
-                vms_to_process.append((stop_virtual_machine, v_m.name, test_id, v_m.tags or {}, vm_creation_time))
+                vms_to_process.append(
+                    (stop_virtual_machine, v_m.name, test_id, v_m.tags or {}, vm_creation_time, azure_vm_facts(v_m))
+                )
                 clean_group = False  # skip cleaning group if there's at least one VM to stop
 
         if clean_group:
-            delete_resource_group(resource_group.name, dry_run=dry_run)
-            for _, vm_name, test_id, tags, launch_time in vms_to_process:
+            # Nothing ends in a dry run or a failed request, so there is no cost to report.
+            if not delete_resource_group(resource_group.name, dry_run=dry_run):
+                continue
+            for _, vm_name, test_id, tags, launch_time, facts in vms_to_process:
                 update_argus_resource_status(
-                    test_id=test_id, resource_name=vm_name, action="terminate", tags=tags, launch_time=launch_time
+                    test_id=test_id,
+                    resource_name=vm_name,
+                    action="terminate",
+                    tags=tags,
+                    launch_time=launch_time,
+                    facts=facts,
                 )
         else:
-            for action, vm_name, test_id, tags, launch_time in vms_to_process:
-                action(resource_group.name, vm_name, test_id, dry_run=dry_run, tags=tags, launch_time=launch_time)
+            for action, vm_name, test_id, tags, launch_time, facts in vms_to_process:
+                action(
+                    resource_group.name,
+                    vm_name,
+                    test_id,
+                    dry_run=dry_run,
+                    tags=tags,
+                    launch_time=launch_time,
+                    facts=facts,
+                )
 
 
 if __name__ == "__main__":

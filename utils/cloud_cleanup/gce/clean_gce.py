@@ -6,6 +6,7 @@ from pytz import utc
 
 from sdcm.utils.context_managers import environment
 from sdcm.utils.gce_utils import SUPPORTED_PROJECTS, get_gce_compute_instances_client
+from sdcm.utils.instance_facts import gce_instance_facts
 from sdcm.utils.log import setup_stdout_logger
 from utils.cloud_cleanup import DEFAULT_KEEP_HOURS, get_keep_hours_from_tags, should_keep, update_argus_resource_status
 
@@ -47,6 +48,7 @@ def clean_gce_instances(instances_client, project_id, dry_run):
                             "terminate",
                             instance_metadata,
                             vm_creation_time,
+                            gce_instance_facts(instance),
                         )
                     except Exception as exc:  # noqa: BLE001
                         LOGGER.error("error while terminating instance %s: %s", instance.name, exc)
@@ -70,6 +72,7 @@ def clean_gce_instances(instances_client, project_id, dry_run):
                             "stop",
                             instance_metadata,
                             vm_creation_time,
+                            gce_instance_facts(instance),
                         )
                     except Exception as exc:  # noqa: BLE001
                         LOGGER.error("error while stopping instance %s: %s", instance.name, exc)

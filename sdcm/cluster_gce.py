@@ -58,6 +58,7 @@ from sdcm.utils.gce_utils import (
     get_gce_compute_disks_client,
     wait_for_extended_operation,
 )
+from sdcm.utils.instance_facts import gce_is_spot
 from sdcm.utils.minicloud.endpoint import is_minicloud_active
 from sdcm.utils.net import resolve_ip_to_dns
 from sdcm.wait import exponential_retry
@@ -319,9 +320,7 @@ class GCENode(cluster.BaseNode):
 
     @property
     def is_spot(self):
-        # SCT requests spot through the provisioning model; `preemptible` is only the legacy flag.
-        scheduling = self._instance.scheduling
-        return scheduling.provisioning_model == "SPOT" or bool(scheduling.preemptible)
+        return gce_is_spot(self._instance.scheduling)
 
     def check_spot_termination(self):
         """Check if a spot instance termination was initiated by the cloud.

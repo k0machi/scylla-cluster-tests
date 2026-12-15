@@ -99,7 +99,9 @@ pricing_tier, leaked)`. More instances send it.
 
 ### Module API
 
-`sdcm/utils/cost_reporting.py`:
+`sdcm/utils/instance_facts.py`, a new module with no cloud SDK import. Each
+`*_facts` builder reads one cloud's object and returns None, with a warning,
+for an object it cannot read:
 
 ```python
 @dataclass(frozen=True)
@@ -111,6 +113,17 @@ class InstanceFacts:
     is_spot: bool
 
 
+def aws_instance_facts(region: str, instance: dict | Any) -> InstanceFacts | None: ...
+def aws_resource_facts(instance: Any) -> InstanceFacts | None: ...
+def gce_instance_facts(instance: Any) -> InstanceFacts | None: ...
+def azure_vm_facts(v_m: Any) -> InstanceFacts | None: ...
+def oci_instance_facts(region: str, instance: Any) -> InstanceFacts | None: ...
+def vm_instance_facts(cloud: str, vm_instance: Any) -> InstanceFacts | None: ...
+```
+
+`sdcm/utils/cost_reporting.py`:
+
+```python
 def cost_item_from_tags(
     name: str,
     tags: dict[str, str] | None,
@@ -168,3 +181,5 @@ None
 - An instance that the safety net finds alive is leaked when its post behavior was to destroy it. (spec)
 - Report the instances that the provisioner terminates itself. (spec)
 - Ship the change as one pull request. (spec)
+- The facts builders live in a module with no cloud SDK import, because `sct.py` and the cost reporting must stay cheap to import. The node classes and the providers read the lifecycle through the same rules. (build)
+- A facts builder never raises, because a cleanup calls it right after a deletion. (build)

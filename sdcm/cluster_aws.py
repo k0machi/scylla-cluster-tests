@@ -63,6 +63,7 @@ from sdcm.utils.aws_ssm_runner import SSMCommandRunner
 from sdcm.utils.aws_utils import EC2NetworkConfiguration, ec2_instance_wait_public_ip, tags_as_ec2_tags
 from sdcm.utils.common import MINICLOUD_PENDING_INSTANCES_TIMEOUT, PENDING_INSTANCES_TIMEOUT, list_instances_aws
 from sdcm.utils.decorators import retrying
+from sdcm.utils.instance_facts import aws_is_spot
 from sdcm.utils.minicloud.endpoint import is_minicloud_active
 from sdcm.utils.net import to_inet_ntop_format
 from sdcm.utils.parallel_object import ParallelObject
@@ -1067,7 +1068,7 @@ class AWSNode(cluster.BaseNode):
 
     @property
     def is_spot(self):
-        return bool(self._instance.instance_lifecycle and "spot" in self._instance.instance_lifecycle.lower())
+        return aws_is_spot(self._instance.instance_lifecycle)
 
     def query_aws_metadata(self, path: str) -> str:
         return self.query_metadata(

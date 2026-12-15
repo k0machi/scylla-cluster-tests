@@ -41,24 +41,22 @@ decision when the Design section does not state the reason.
 ## Task 2 — price an instance from its facts
 
 **Files:**
+- Create: `sdcm/utils/instance_facts.py`
 - Modify: `sdcm/utils/cost_reporting.py` (`cost_item_from_tags`, `report_costs_from_tags`)
-- Modify: `sdcm/cluster_gce.py` (`GCENode.is_spot`)
-- Modify: `sdcm/provision/gce/utils.py`
+- Modify: `sdcm/cluster_aws.py` (`AWSNode.is_spot`), `sdcm/cluster_gce.py` (`GCENode.is_spot`)
 - Modify: `sdcm/provision/oci/virtual_machine_provider.py` (`VirtualMachineProvider.convert_to_vm_instance`)
-- Test: `unit_tests/unit/test_cost_reporting.py`
+- Modify: `sdcm/provision/azure/provisioner.py` (`AzureProvisioner._get_pricing_model`)
+- Test: `unit_tests/unit/test_cost_reporting.py`, `unit_tests/unit/test_instance_facts.py`
 
 **Internals:**
-- `InstanceFacts` dataclass, as the spec states.
-- A cached rate lookup: `functools.lru_cache` around `get_hourly_rate` from `sdcm/utils/cloud_catalog/cost.py`, keyed by cloud, region, type, and lifecycle.
-- Fact builders in `sdcm/utils/cost_reporting.py`: `aws_instance_facts(region, instance)` for a `describe_instances` dict and a boto3 `Instance`; `gce_instance_facts(instance)`; `azure_vm_facts(v_m)` for an SDK `VirtualMachine`; `vm_instance_facts(cloud, vm_instance)` for a `VmInstance`; `oci_instance_facts(region, instance)`.
-- `gce_is_spot(scheduling)` in `sdcm/provision/gce/utils.py`, used by `GCENode.is_spot` and `gce_instance_facts`.
-- `oci_instance_type(instance)` and `oci_is_spot(instance)` in `sdcm/provision/oci/virtual_machine_provider.py`, used by `convert_to_vm_instance` and `oci_instance_facts`.
-- `azure_vm_facts` uses `AzureProvisioner._get_pricing_model` from `sdcm/provision/azure/provisioner.py`.
+- `sdcm/utils/instance_facts.py`: `InstanceFacts`, the builders that the spec lists, the `never_raises` decorator on them, and the lifecycle rules `aws_is_spot`, `gce_is_spot`, `azure_is_spot`, `oci_is_spot`, and `oci_instance_type`. The node classes and the providers use these rules instead of their own copies.
+- `cost_reporting.cached_hourly_rate`: `functools.lru_cache` around `get_hourly_rate` from `sdcm/utils/cloud_catalog/cost.py`, keyed by cloud, region, type, and lifecycle.
+- `cost_reporting.rate_from_facts(facts)`: the rate of an untagged instance, or None.
 
-- [ ] Write the failing tests: the tag wins over the facts; an untagged instance is priced from its facts; an unknown rate gives no item; the lookup runs once for many instances of one type; each fact builder reads its cloud object correctly; `report_costs_from_tags` takes 3-tuples and 4-tuples.
-- [ ] Run them with `uv run sct.py unit-tests -t unit/test_cost_reporting.py` and confirm that the assertions fail.
-- [ ] Write the smallest change that makes them pass.
-- [ ] Run `uv run sct.py pre-commit`.
+- [x] Write the failing tests: the tag wins over the facts; an untagged instance is priced from its facts; an unknown rate gives no item; the lookup runs once for many instances of one type; each fact builder reads its cloud object correctly; `report_costs_from_tags` takes 3-tuples and 4-tuples.
+- [x] Run them with `uv run sct.py unit-tests -t unit/test_cost_reporting.py` and confirm that the assertions fail.
+- [x] Write the smallest change that makes them pass.
+- [x] Run `uv run sct.py pre-commit`.
 
 ## Task 3 — `clean-resources` sends the facts
 
@@ -66,23 +64,23 @@ decision when the Design section does not state the reason.
 - Modify: `sdcm/utils/resources_cleanup.py` (`clean_instances_oci`, `clean_instances_aws`, `clean_instances_gce`, `clean_instances_azure`)
 - Test: `unit_tests/unit/test_clean_cloud_resources_func.py`
 
-- [ ] Write the failing tests: on each cloud, the cleanup of an untagged instance passes its facts to `report_costs_from_tags`.
-- [ ] Confirm that they fail.
-- [ ] Pass the facts at each `report_costs_from_tags` call. Keep the AWS and OCI skip of the instances that already terminate.
-- [ ] Run `uv run sct.py pre-commit`.
+- [x] Write the failing tests: on each cloud, the cleanup of an untagged instance passes its facts to `report_costs_from_tags`.
+- [x] Confirm that they fail.
+- [x] Pass the facts at each `report_costs_from_tags` call. Keep the AWS and OCI skip of the instances that already terminate.
+- [x] Run `uv run sct.py pre-commit`.
 
 ## Task 4 — the cloud sweep sends the facts
 
 **Files:**
 - Modify: `utils/cloud_cleanup/__init__.py` (`update_argus_resource_status`)
 - Modify: `utils/cloud_cleanup/aws/clean_aws.py`, `utils/cloud_cleanup/gce/clean_gce.py`, `utils/cloud_cleanup/azure/clean_azure.py`, `utils/cloud_cleanup/oci/clean_oci.py`
-- Test: `unit_tests/unit/test_cost_reporting.py`
+- Test: `unit_tests/unit/test_cost_reporting.py`, `unit_tests/unit/test_cloud_cleanup_instance_facts.py`
 
-- [ ] Write the failing tests: `update_argus_resource_status` passes the facts through; each sweep builds them from the object it holds.
-- [ ] Confirm that they fail.
-- [ ] Add the `facts` parameter and pass it from each sweep. Update the docstring of `update_argus_resource_status`.
-- [ ] Run `uv run sct.py pre-commit` and the unit tests that tasks 2 to 4 touch.
-- [ ] Commit tasks 2 to 4: `feature(cost): price an untagged instance from its type and lifecycle`.
+- [x] Write the failing tests: `update_argus_resource_status` passes the facts through; each sweep builds them from the object it holds.
+- [x] Confirm that they fail.
+- [x] Add the `facts` parameter and pass it from each sweep. Update the docstring of `update_argus_resource_status`.
+- [x] Run `uv run sct.py pre-commit` and the unit tests that tasks 2 to 4 touch.
+- [x] Commit tasks 2 to 4: `feature(cost): price an untagged instance from its type and lifecycle`.
 
 ## Task 5 — the safety net in `finish-argus-test-run`
 

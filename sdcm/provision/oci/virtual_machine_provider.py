@@ -41,6 +41,7 @@ from sdcm.provision.provisioner import (
     VmInstance,
 )
 from sdcm.provision.user_data import UserDataBuilder
+from sdcm.utils.instance_facts import oci_instance_type, oci_is_spot
 from sdcm.utils.oci_utils import (
     OCI_INSTANCE_ACTION_RETRY_STRATEGY,
     OciService,
@@ -596,15 +597,8 @@ class VirtualMachineProvider:
             private_ip = ""
             private_dns_name = ""
 
-        pricing_model = PricingModel.ON_DEMAND
-        if oci_instance.preemptible_instance_config:
-            pricing_model = PricingModel.SPOT
-
-        # A Flex shape is sized at launch, so the bare shape name says nothing about its size.
-        # Carry the OCPU count, as `oci_instance_type_*` and the instance catalog both spell it.
-        instance_type = oci_instance.shape
-        if oci_instance.shape_config and oci_instance.shape_config.ocpus and "Flex" in instance_type:
-            instance_type = f"{instance_type}:{int(oci_instance.shape_config.ocpus)}"
+        pricing_model = PricingModel.SPOT if oci_is_spot(oci_instance) else PricingModel.ON_DEMAND
+        instance_type = oci_instance_type(oci_instance)
 
         # Extract SCT metadata from tags if available
         tags = oci_instance.defined_tags or {}
