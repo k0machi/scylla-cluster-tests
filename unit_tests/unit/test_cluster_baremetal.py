@@ -1423,7 +1423,7 @@ def test_the_node_records_the_baseline_before_installing_anything(monkeypatch):
     monkeypatch.setattr(PhysicalMachineNode, "external_address", "1.2.3.4", raising=False)
     monkeypatch.setattr(PhysicalMachineNode, "__str__", lambda self: "db-node-1")
     monkeypatch.setattr(sdcm_cluster.RemoteCmdRunnerBase, "create_remoter", lambda **_: MagicMock())
-    for method in ("resolve_ip_addresses", "wait_ssh_up", "_reconfigure_agent", "_init_remoter"):
+    for method in ("resolve_ip_addresses", "_record_hourly_rate", "wait_ssh_up", "_reconfigure_agent", "_init_remoter"):
         monkeypatch.setattr(node, method, lambda *_, **__: None)
     node.record_host_baseline = lambda: calls.append("baseline")
     node.configure_remote_logging = lambda: calls.append("vector")

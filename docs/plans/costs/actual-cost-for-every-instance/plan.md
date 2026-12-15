@@ -36,7 +36,7 @@ decision when the Design section does not state the reason.
 - [x] Call `_record_hourly_rate()` at the start of `BaseNode.init()`; price an unpriced node in `_report_cost_in_argus()` with `tag_instance=False`.
 - [x] Stub `_record_hourly_rate` in the baremetal init-order test.
 - [x] Run the unit tests and the pre-commit checks.
-- [ ] Commit: `fix(cost): price a node before its setup can fail`.
+- [x] Commit: `fix(cost): price a node before its setup can fail`.
 
 ## Task 2 — price an instance from its facts
 

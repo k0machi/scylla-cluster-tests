@@ -16,6 +16,7 @@
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -257,7 +258,7 @@ def test_report_cost_items_never_raises():
 
 def _node(backend="aws", instance_type="i4i.4xlarge", is_spot=True, add_tags=None):
     tagged = {}
-    return SimpleNamespace(
+    node = SimpleNamespace(
         parent_cluster=SimpleNamespace(params={"cluster_backend": backend}, node_type="scylla-db"),
         _instance_type=instance_type,
         vm_region="eu-west-1",
@@ -270,6 +271,8 @@ def _node(backend="aws", instance_type="i4i.4xlarge", is_spot=True, add_tags=Non
         tagged=tagged,
         _is_zero_token_node=False,
     )
+    node._record_hourly_rate = partial(BaseNode._record_hourly_rate, node)
+    return node
 
 
 @pytest.fixture(name="priced_at")
@@ -324,11 +327,40 @@ def test_teardown_reports_the_node_cost(priced_at):
     assert item.cost == pytest.approx(1.0, rel=1e-3)
 
 
-def test_teardown_of_an_unpriced_node_sends_nothing():
-    """At teardown a node with no recorded rate sends nothing to Argus."""
+def test_teardown_of_a_node_with_an_unknown_rate_sends_nothing(monkeypatch):
+    """At teardown a node whose instance type has no price sends nothing to Argus."""
+    monkeypatch.setattr("sdcm.cluster.get_hourly_rate", lambda *_args, **_kwargs: InstanceRate.unknown())
     client = _FakeArgus()
     BaseNode._report_cost_in_argus(_node(), client)
     assert client.items == []
+
+
+def test_teardown_of_a_node_never_priced_prices_it_without_tagging(priced_at):
+    """A node torn down before init() priced it still reports its cost, and leaves the dying instance untagged."""
+    node = _node()
+    client = _FakeArgus()
+    BaseNode._report_cost_in_argus(node, client)
+    assert priced_at == [("aws", "eu-west-1", "i4i.4xlarge", True)]
+    assert node.tagged == {}
+    [item] = client.items
+    assert item.cost == pytest.approx(1.0, rel=1e-3)
+
+
+def test_a_node_whose_setup_fails_is_already_priced_and_tagged(priced_at):
+    """init() prices and tags the node before its first setup step, so a failed setup still leaves a price."""
+    node = _node()
+    node.logdir = None
+    node.resolve_ip_addresses = lambda: None
+    node.ssh_login_info = {"user": "centos"}
+
+    def ssh_never_up():
+        raise TimeoutError("SSH never came up")
+
+    node._ssh_address = ssh_never_up
+    with pytest.raises(TimeoutError):
+        BaseNode.init(node)
+    assert node.hourly_rate.price_per_hour == 0.5
+    assert node.tagged == {PRICE_TAG: "500000", PRICING_TIER_TAG: "spot"}
 
 
 def test_teardown_reports_a_zero_token_node_in_its_own_category(priced_at):

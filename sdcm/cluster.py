@@ -756,6 +756,10 @@ class BaseNode(AutoSshContainerMixin):
         # of this node.
         self.resolve_ip_addresses()
         self.log = SDCMAdapter(self.log, extra={"prefix": str(self)})
+        # Priced first: the instance costs money from now on, and any setup step below can fail.
+        # A node priced only at the end of init() reported nothing when its setup failed, and
+        # neither did the cleanup that terminated it, for want of the price tag.
+        self._record_hourly_rate()
         if self.ssh_login_info:
             self.ssh_login_info.update(self._ssh_address())
 
@@ -782,7 +786,6 @@ class BaseNode(AutoSshContainerMixin):
         self._init_port_mapping()
 
         self.set_keep_alive()
-        self._record_hourly_rate()
         if (
             self.node_type == "db"
             and not self.is_kubernetes()
@@ -1165,13 +1168,15 @@ class BaseNode(AutoSshContainerMixin):
         """Add tags to this node's cloud instance. Only cloud backends have an instance to tag."""
         raise NotImplementedError()
 
-    def _record_hourly_rate(self) -> None:
+    def _record_hourly_rate(self, tag_instance: bool = True) -> None:
         """Price this node at the lifecycle it actually got, and write that price on its instance.
 
         The in-memory rate is what this node's own teardown reports. The tag is for whatever
         else may terminate the instance - a cleanup or reaper job in another process sees only
         the cloud instance, so the price has to be on it. Best-effort: a node that cannot be
         priced or tagged reports no cost, which Argus shows as unknown rather than zero.
+
+        Pass `tag_instance=False` to price a node whose instance is going away.
         """
         params = self.parent_cluster.params if self.parent_cluster else {}
         cloud = backend_to_cloud(params.get("cluster_backend"), params.get("xcloud_provider"))
@@ -1179,7 +1184,7 @@ class BaseNode(AutoSshContainerMixin):
             return
         try:
             self.hourly_rate = get_hourly_rate(cloud, self.vm_region, self._instance_type, is_spot=self.is_spot)
-            if tags := price_tags(self.hourly_rate):
+            if tag_instance and (tags := price_tags(self.hourly_rate)):
                 self._add_tags(tags)
         except NotImplementedError:
             self.log.debug("No cloud instance to tag with this node's hourly price")
@@ -1191,7 +1196,13 @@ class BaseNode(AutoSshContainerMixin):
 
         Priced at the lifecycle the node actually got, so a spot node that fell back to
         on-demand reports on-demand. A node without a known rate sends nothing.
+
+        A node never priced is priced here: its init() failed before it got that far (a
+        backend's own setup runs before `BaseNode.init()`), and it is torn down by
+        `terminate_on_failure`. Its instance-hours were spent all the same.
         """
+        if self.hourly_rate is None:
+            self._record_hourly_rate(tag_instance=False)
         if not self.hourly_rate or not self.hourly_rate.known:
             return
         node_type = self.parent_cluster.node_type if self.parent_cluster else self.node_type

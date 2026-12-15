@@ -161,8 +161,9 @@ tags are valid on AWS, GCE, Azure and OCI.
 
 The cost is reported when the instance goes away:
 
-- **SCT terminates the node** (a nemesis replacing it, a cluster shrink): hourly price × time
-  since the node was created.
+- **SCT terminates the node** (a nemesis replacing it, a cluster shrink, or a node whose setup
+  failed): hourly price × time since the node was created. The price is recorded before the
+  node's first setup step, so a node that never comes up is reported too.
 - **The job's own cleanup stage terminates it** (`clean-resources --post-behavior`): price
   read from the instance's tags × time since the cloud launched it. With the default
   `execute_post_behavior: false` this is where every CI run's nodes end, so it is not marked
