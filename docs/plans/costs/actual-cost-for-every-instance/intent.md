@@ -73,7 +73,8 @@ or `sdcm/provision/` writes a price tag.
 - An instance that has no price tag sends a cost item when its instance type
   has a known price for its region and its lifecycle (spot or on-demand).
 - An instance that is still alive when the run finishes sends its cost up to
-  that time. It is marked leaked when its post behavior was to destroy it.
+  that time, not leaked. In SCT, leaked means only what the scheduled cloud
+  sweep finds.
 - An unknown price still sends nothing. SCT never sends a zero for an unknown
   cost.
 - A failure of the cost report never changes the result of a termination, of

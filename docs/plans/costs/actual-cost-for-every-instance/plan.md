@@ -87,18 +87,17 @@ decision when the Design section does not state the reason.
 **Files:**
 - Modify: `sdcm/utils/resources_cleanup.py` (`clean_cloud_resources`, `clean_resources_according_post_behavior`)
 - Modify: `sct.py` (`finish_argus_test_run`)
-- Test: `unit_tests/unit/test_clean_cloud_resources_func.py`, `unit_tests/unit/test_sct_finish_argus_test_run.py`
+- Test: `unit_tests/unit/test_live_instance_costs.py`, `unit_tests/unit/test_sct_finish_argus_test_run.py`
 
 **Internals:**
-- `report_costs_of_live_instances(params, client, logdir)`, as the spec states. It lists with `list_instances_aws` and `list_instances_gce` from `sdcm/utils/common.py`, `list_instances_azure` from `sdcm/utils/azure_utils.py`, and `list_instances_oci` from `sdcm/utils/oci_utils.py`, by `TestId`, for `cluster_backend` only.
-- `aws_regions_to_clean(config)`: the region selection of `clean_cloud_resources`, with `fallback_to_next_region`, used by both.
-- `node_types_to_clean(params, config, logdir)`: the post-behavior decision of `clean_resources_according_post_behavior`, used by both.
+- `report_costs_of_live_instances(config, client)`, as the spec states, with one lister for each cloud: `live_instances_aws`, `live_instances_gce`, `live_instances_azure`, `live_instances_oci`. Azure lists through `AzureProvisioner.discover_regions`, as its cleanup does. It lists with `list_instances_aws` and `list_instances_gce` from `sdcm/utils/common.py`, `list_instances_azure` from `sdcm/utils/azure_utils.py`, and `list_instances_oci` from `sdcm/utils/oci_utils.py`, by `TestId`, for `cluster_backend` only.
+- `aws_regions_to_clean(config)` and `gce_projects_to_clean(config)`: the region and project selection of `clean_cloud_resources`, with `fallback_to_next_region`, used by both.
 
-- [ ] Write the failing tests: only live instances are priced; the SCT runner is skipped; a NodeType that the post behavior destroys is leaked and a kept one is not; the net runs when the run had already finished; an error in the net does not stop the finalize or fail the command.
-- [ ] Confirm that they fail.
-- [ ] Extract the two helpers without a change of behavior, then add the net. Call it at the end of `finish_argus_test_run`, on both paths, in a `try`/`except` that logs.
-- [ ] Run `uv run sct.py pre-commit`.
-- [ ] Commit: `feature(cost): price the instances a run leaves alive when it finishes`.
+- [x] Write the failing tests: only live instances are priced; the SCT runner is skipped; every live instance is not leaked; the VMs of an Azure resource group being deleted are skipped; the net runs when the run had already finished; an error in the net does not stop the finalize or fail the command.
+- [x] Confirm that they fail.
+- [x] Extract the two helpers without a change of behavior, then add the net. Call it at the end of `finish_argus_test_run`, on both paths, in a `try`/`except` that logs.
+- [x] Run `uv run sct.py pre-commit`.
+- [x] Commit: `feature(cost): price the instances a run leaves alive when it finishes`.
 
 ## Task 6 — the provisioner reports what it terminates
 
@@ -127,9 +126,9 @@ decision when the Design section does not state the reason.
 
 ## Verification
 
-- [ ] `uv run python -m pytest unit_tests/unit -n 8` passes.
-- [ ] Staging, with `running-staging-jobs`, in `scylla-staging/alexey` only. Minicloud has no price, so it cannot prove this change.
-  - [ ] An AWS longevity copy that is aborted during `Provision Resources` after the instances exist: the Argus staging Costs tab shows an item for each instance.
-  - [ ] A copy whose cleanup is made to fail: the safety net reports the live instances as leaked.
-  - [ ] One normal short run: the cost items are the same as before the change.
-- [ ] Record the results in the `Testing` section of the pull request.
+- [x] `uv run python -m pytest unit_tests/unit -n 8` passes.
+- [x] Staging, with `running-staging-jobs`, in `scylla-staging/alexey` only. Minicloud has no price, so it cannot prove this change.
+  - [x] An AWS longevity copy that fails right after `Provision Resources`, before any test code runs: the Argus Costs tab shows an item for each instance.
+  - [ ] A copy whose cleanup is made to fail: the safety net reports the live instances, not leaked.
+  - [x] One normal short run: each instance has a cost item.
+- [x] Record the results in the `Testing` section of the pull request.

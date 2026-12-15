@@ -13,12 +13,13 @@
 
 """finish-argus-test-run: an ABORTED build with infra errors in its events becomes TEST_ERROR."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from click.testing import CliRunner
 
 import sct
+from argus.client.base import ArgusClientError
 from argus.common.enums import TestStatus as ArgusStatus  # not "Test*", pytest would try to collect it
 from sdcm.sct_events.events_device import EVENTS_LOG_DIR
 from sdcm.sct_events.file_logger import CRITICAL_LOG, ERROR_LOG, SEVERITY_LOG_FILES
@@ -89,3 +90,48 @@ def test_aborted_without_testrun_dir_stays_aborted(runner, test_config) -> None:
     get_testrun_dir.assert_called_once_with("/custom/logdir", TEST_ID)
     test_config.argus_client().set_sct_run_status.assert_called_once_with(ArgusStatus.ABORTED)
     test_config.argus_client().finalize_sct_run.assert_called_once()
+
+
+@pytest.fixture
+def live_instance_costs():
+    """Patch the safety net that prices the instances a run left alive."""
+    with patch("sct.report_costs_of_live_instances") as report_live:
+        yield report_live
+
+
+@pytest.mark.parametrize(
+    "jenkins_status, argus_status, finalized",
+    [
+        pytest.param("ABORTED", None, True, id="aborted"),
+        pytest.param("FAILURE", ArgusStatus.RUNNING, True, id="unfinished-run"),
+        pytest.param("SUCCESS", ArgusStatus.PASSED, False, id="already-finished-run"),
+    ],
+)
+def test_finish_prices_the_live_instances_after_the_finalize(
+    runner, test_config, live_instance_costs, jenkins_status, argus_status, finalized
+):
+    """The safety net runs on every path, after the finalize."""
+    calls = MagicMock()
+    argus_client = test_config.argus_client()
+    argus_client.get_status.return_value = argus_status
+    calls.attach_mock(argus_client.finalize_sct_run, "finalize")
+    calls.attach_mock(live_instance_costs, "report_live")
+    with patch("sct.get_testrun_dir", return_value=None):
+        result = runner.invoke(sct.finish_argus_test_run, ["--jenkins-status", jenkins_status])
+
+    assert result.exit_code == 0, result.output
+    expected = [call.report_live(sct.SCTConfiguration.return_value, argus_client)]
+    if finalized:
+        expected.insert(0, call.finalize())
+    assert calls.mock_calls == expected
+
+
+def test_finish_prices_the_live_instances_when_argus_fails_to_finalize(runner, test_config, live_instance_costs):
+    """An Argus error while finishing the run still leaves the safety net to run."""
+    argus_client = test_config.argus_client()
+    argus_client.set_sct_run_status.side_effect = ArgusClientError("argus is down")
+    with patch("sct.get_testrun_dir", return_value=None):
+        result = _run_finish(runner, "--logdir", "/custom/logdir")
+
+    assert result.exit_code == 0, result.output
+    live_instance_costs.assert_called_once_with(sct.SCTConfiguration.return_value, argus_client)

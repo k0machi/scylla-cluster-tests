@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections import defaultdict
 from contextlib import contextmanager
+from datetime import datetime
 
 import boto3
 import google.api_core.exceptions
@@ -48,6 +49,7 @@ from sdcm.utils.argus import (
 )
 from sdcm.utils.aws_kms import AwsKms
 from sdcm.utils.aws_region import AwsRegion
+from sdcm.utils.azure_utils import AzureService
 from sdcm.utils.baremetal_hosts import host_ssh_address
 from sdcm.utils.common import (
     all_aws_regions,
@@ -75,7 +77,13 @@ from sdcm.utils.gce_utils import (
     GkeCleaner,
     get_gce_compute_instances_client,
 )
-from sdcm.utils.instance_facts import aws_instance_facts, gce_instance_facts, oci_instance_facts, vm_instance_facts
+from sdcm.utils.instance_facts import (
+    InstanceFacts,
+    aws_instance_facts,
+    gce_instance_facts,
+    oci_instance_facts,
+    vm_instance_facts,
+)
 from sdcm.utils.oci_utils import (
     SUPPORTED_REGIONS,
     OciService,
@@ -106,6 +114,22 @@ def init_argus_client(test_id: str, use_tunnel: bool | None = None, log_dir: str
     return argus_client
 
 
+def aws_regions_to_clean(config) -> list[str] | None:
+    """The AWS regions where a run may have left resources: its own, or every fallback-eligible one."""
+    if not config.get("fallback_to_next_region"):
+        return config.region_names
+    # region fallback may have relocated the cluster, so scan the fallback-eligible regions, not
+    # every AWS region (which would hit unreachable opt-in regions e.g. me-south-1 and time out).
+    aws_regions = sorted(set(AWS_SUPPORTED_REGIONS) | set(config.region_names or []))
+    LOGGER.info("fallback_to_next_region enabled: scanning fallback-eligible AWS regions for cleanup: %s", aws_regions)
+    return aws_regions
+
+
+def gce_projects_to_clean(config) -> list[str]:
+    """The GCE projects where a run may have left resources."""
+    return [config.get("gce_project") or "gcp-sct-project-1"]
+
+
 def clean_cloud_resources(tags_dict, config=None, dry_run=False):
     """
     Clean up cloud resources created in various cloud platforms.
@@ -132,15 +156,8 @@ def clean_cloud_resources(tags_dict, config=None, dry_run=False):
             failures.append((name, exc))
 
     cluster_backend = config.get("cluster_backend") or ""
-    aws_regions = config.region_names
-    if config.get("fallback_to_next_region"):
-        # region fallback may have relocated the cluster, so scan the fallback-eligible regions, not
-        # every AWS region (which would hit unreachable opt-in regions e.g. me-south-1 and time out).
-        aws_regions = sorted(set(AWS_SUPPORTED_REGIONS) | set(config.region_names or []))
-        LOGGER.info(
-            "fallback_to_next_region enabled: scanning fallback-eligible AWS regions for cleanup: %s", aws_regions
-        )
-    gce_projects = [config.get("gce_project") or "gcp-sct-project-1"]
+    aws_regions = aws_regions_to_clean(config)
+    gce_projects = gce_projects_to_clean(config)
 
     if cluster_backend.startswith("k8s-local"):
         LOGGER.info("No remote resources are expected in the local K8S setups. Skipping.")
@@ -1037,6 +1054,135 @@ def clean_resources_according_post_behavior(params, config, logdir, dry_run=Fals
     clean_cloud_resources(params | {"NodeType": node_types_to_cleanup}, config=config, dry_run=dry_run)
 
 
+#: An instance as the cost report takes it: name, tags, launch time, facts.
+LiveInstance = tuple[str, dict[str, str], datetime | str | None, InstanceFacts | None]
+
+
+def node_type_from_tags(tags: dict[str, str] | None) -> str:
+    """The `NodeType` tag; GCE lowercases label keys, so it is read in any case."""
+    return {key.lower(): value for key, value in (tags or {}).items()}.get("nodetype", "")
+
+
+def live_instances_aws(test_id: str, regions: list[str] | None) -> list[LiveInstance]:
+    """The pending or running EC2 instances of a run."""
+    tags_dict = {"TestId": test_id}
+    if regions:
+        instances_by_region = {}
+        for region in regions:
+            instances_by_region |= list_instances_aws(tags_dict=tags_dict, region_name=region, group_as_region=True)
+    else:
+        instances_by_region = list_instances_aws(tags_dict=tags_dict, group_as_region=True)
+    live = []
+    for region, instances in instances_by_region.items():
+        for instance in instances:
+            if instance.get("State", {}).get("Name") not in ("pending", "running"):
+                continue
+            tags = aws_tags_to_dict(instance.get("Tags"))
+            name = tags.get("Name", instance.get("InstanceId"))
+            live.append((name, tags, instance.get("LaunchTime"), aws_instance_facts(region, instance)))
+    return live
+
+
+def live_instances_gce(test_id: str, projects: list[str]) -> list[LiveInstance]:
+    """The GCE instances of a run that are starting or running."""
+    live = []
+    for project in projects:
+        with environment(SCT_GCE_PROJECT=project):
+            for instance in list_instances_gce(tags_dict={"TestId": test_id}, verbose=False):
+                if instance.status not in ("PROVISIONING", "STAGING", "RUNNING"):
+                    continue
+                labels = dict(instance.labels)
+                live.append((instance.name, labels, instance.creation_timestamp, gce_instance_facts(instance)))
+    return live
+
+
+def live_instances_azure(test_id: str, regions: list[str]) -> list[LiveInstance]:
+    """The Azure VMs of a run, outside the resource groups Azure is already deleting.
+
+    Its resource groups hold nothing else. Cleanup deletes a whole group without waiting, and its
+    VMs can still read as provisioned for a while; pricing them up to now would replace the cost
+    the cleanup has just sent.
+    """
+    azure_service = AzureService()
+    deleting = {
+        group.name
+        for group in azure_service.resource.resource_groups.list()
+        if getattr(group.properties, "provisioning_state", None) == "Deleting"
+    }
+    return [
+        (v_m.name, v_m.tags, v_m.creation_time, vm_instance_facts("azure", v_m))
+        for provisioner in AzureProvisioner.discover_regions(test_id, regions=regions, azure_service=azure_service)
+        if provisioner.resource_group_name not in deleting
+        for v_m in provisioner.list_instances()
+    ]
+
+
+def live_instances_oci(test_id: str) -> list[LiveInstance]:
+    """The OCI instances of a run that are starting or running."""
+    return [
+        (
+            instance.display_name,
+            (instance.defined_tags or {}).get(TAG_NAMESPACE, {}),
+            instance.time_created,
+            oci_instance_facts(instance.region, instance),
+        )
+        for instance in list_instances_oci(tags_dict={"TestId": test_id}, verbose=False)
+        if instance.lifecycle_state in ("PROVISIONING", "STARTING", "RUNNING")
+    ]
+
+
+def report_costs_of_live_instances(config, client) -> bool:
+    """Send the cost so far of each live instance of the run, not leaked. Never raises.
+
+    The safety net of `finish-argus-test-run`, for what the cleanup stage left behind: a failed
+    cleanup, a pipeline that never got to it, or nodes kept on purpose. In SCT, leaked means only
+    what the scheduled cloud sweep finds; it reports such an instance as leaked if it reaches it.
+    Whatever terminates an instance later sends its final cost under the same name, which replaces
+    this one in Argus. The SCT runner is skipped: it is still up while the run finishes.
+
+    A live instance is a warning, unless the post behavior of its node type is `keep` or
+    `keep-on-failure`: then it can be alive on purpose, and it is logged at info. The run's status
+    is not read here, so a `keep-on-failure` node of a passed run is logged at info too.
+
+    Returns whether anything was sent.
+    """
+    try:
+        test_id = config.get("test_id")
+        listers = {
+            "aws": lambda: live_instances_aws(test_id, aws_regions_to_clean(config)),
+            "gce": lambda: live_instances_gce(test_id, gce_projects_to_clean(config)),
+            "azure": lambda: live_instances_azure(test_id, config.get("azure_region_name") or []),
+            "oci": lambda: live_instances_oci(test_id),
+        }
+        lister = listers.get(config.get("cluster_backend") or "")
+        if not test_id or lister is None:
+            return False
+        instances = [instance for instance in lister() if node_type_from_tags(instance[1]) != "sct-runner"]
+        if not instances:
+            LOGGER.info("No instance of run %s is alive after its cleanup", test_id)
+            return False
+        kept_types = {
+            node_type
+            for behavior in get_post_behavior_actions(config).values()
+            if behavior["action"] in ("keep", "keep-on-failure")
+            for node_type in behavior["node_types"]
+        }
+        kept = [instance[0] for instance in instances if node_type_from_tags(instance[1]) in kept_types]
+        left = [instance[0] for instance in instances if node_type_from_tags(instance[1]) not in kept_types]
+        if left:
+            LOGGER.warning(
+                "Run %s still has %d instance(s) alive after its cleanup: %s", test_id, len(left), ", ".join(left)
+            )
+        if kept:
+            LOGGER.info(
+                "Run %s keeps %d instance(s) alive by its post behavior: %s", test_id, len(kept), ", ".join(kept)
+            )
+        return report_costs_from_tags(client, instances, leaked=False)
+    except Exception:  # noqa: BLE001 - the cost report must never fail the finish of a run
+        LOGGER.warning("Could not report the cost of the instances the run left alive", exc_info=True)
+        return False
+
+
 @retrying(n=30, sleep_time=10, allowed_exceptions=(ClientError,))
 def clean_placement_groups_aws(tags_dict: dict, regions=None, dry_run=False):
     """Remove all placement groups with specific tags in AWS."""
@@ -1283,7 +1429,7 @@ def clean_clusters_scylla_cloud(tags_dict: dict, config: dict, dry_run: bool = F
         clean_placement_groups_aws(tags_dict, regions=aws_regions, dry_run=dry_run)
         clean_blackhole_routes_aws(config, regions=aws_regions, dry_run=dry_run)
     elif xcloud_provider == "gce":
-        gce_projects = [config.get("gce_project") or "gcp-sct-project-1"]
+        gce_projects = gce_projects_to_clean(config)
         gce_regions = config.gce_datacenters
         for project in gce_projects:
             with environment(SCT_GCE_PROJECT=project):

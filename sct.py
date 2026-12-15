@@ -179,6 +179,7 @@ lazy from sdcm.utils.resources_cleanup import (
     clean_cloud_resources,
     clean_resources_according_post_behavior,
     init_argus_client,
+    report_costs_of_live_instances,
 )
 lazy from sdcm.utils.sct_cmd_helpers import CloudRegion, add_file_logger, get_all_regions, get_test_config
 lazy from sdcm.utils.scylla_sha import scylla_sha_from_version
@@ -3591,6 +3592,7 @@ def spot_retry_decision(attempt):
 @click.option("-s", "--jenkins-status", type=str, help="jenkins build status", required=True)
 @click.option("--logdir", type=str, help="directory with test run")
 def finish_argus_test_run(jenkins_status, logdir):
+    argus_client = None
     try:
         LOGGER.info("Finishing Argus TestRun with jenkins status %s", jenkins_status)
         params = SCTConfiguration()
@@ -3600,6 +3602,7 @@ def finish_argus_test_run(jenkins_status, logdir):
             return
         test_config.set_test_id_only(params.get("test_id"))
         test_config.init_argus_client(params)
+        argus_client = test_config.argus_client()
         if jenkins_status == "ABORTED":
             new_status = TestStatus.ABORTED
             testrun_dir = get_testrun_dir(logdir or test_config.base_logdir(), params.get("test_id"))
@@ -3613,12 +3616,18 @@ def finish_argus_test_run(jenkins_status, logdir):
             status = test_config.argus_client().get_status()
             if status in [TestStatus.PASSED, TestStatus.FAILED, TestStatus.TEST_ERROR]:
                 LOGGER.info("Argus TestRun already finished with status %s", status.value)
-                return
-            new_status = TestStatus.FAILED
-        test_config.argus_client().set_sct_run_status(new_status)
-        test_config.argus_client().finalize_sct_run()
+                new_status = None
+            else:
+                new_status = TestStatus.FAILED
+        if new_status is not None:
+            test_config.argus_client().set_sct_run_status(new_status)
+            test_config.argus_client().finalize_sct_run()
     except ArgusClientError:
         LOGGER.error("Failed to submit data to Argus", exc_info=True)
+    if argus_client is not None:
+        # After the finalize, so a slow cloud listing can never keep the run from finishing.
+        # Argus recomputes the actual cost on every cost item, also after the finalize.
+        report_costs_of_live_instances(params, argus_client)
 
 
 @cli.command("fetch-junit-from-runner", help="copy the junit.xml back")

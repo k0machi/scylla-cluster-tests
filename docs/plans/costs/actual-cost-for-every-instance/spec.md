@@ -43,7 +43,7 @@ sequenceDiagram
     C->>C: price each instance: tag, else instance facts
     C-->>A: cost of each instance it terminates
     F->>F: list live instances of the run
-    F-->>A: cost so far (leaked when it should be gone)
+    F-->>A: cost so far (not leaked)
     S-->>A: cost of each instance it ends (leaked), tag else facts
 ```
 
@@ -70,8 +70,8 @@ a later report of the same instance replaces the earlier one.
 |---|---|
 | The instance has no price tag and its type has no price | Send no cost item for it |
 | The rate lookup fails | `get_hourly_rate` returns an unknown rate; send no cost item |
-| A live instance at finish has a NodeType that the post behavior destroys | Send its cost so far, leaked |
-| A live instance at finish has a NodeType that the post behavior keeps | Send its cost so far, not leaked |
+| An instance is alive at finish, whatever its post behavior | Send its cost so far, not leaked |
+| An Azure resource group is being deleted at finish | Skip its VMs: the cleanup has sent their cost |
 | A live instance at finish is the SCT runner | Skip it |
 | Argus or the cloud API fails during the safety net | Log a warning; the stage result does not change |
 | The provisioner terminates its own partial instances | Send their cost first; a failure of the report does not stop the termination |
@@ -144,7 +144,7 @@ def report_costs_from_tags(
 `sdcm/utils/resources_cleanup.py`:
 
 ```python
-def report_costs_of_live_instances(params: SCTConfiguration, client: ArgusSCTClient, logdir: str | None) -> bool:
+def report_costs_of_live_instances(config: SCTConfiguration, client: ArgusSCTClient) -> bool:
     """Send the cost so far of each live instance of the run. Never raises."""
 ```
 
@@ -178,7 +178,7 @@ None
 
 - Price in `clean-resources`, because it is the last point where GCE and Azure still list an instance. (spec)
 - Add the safety net in `finish-argus-test-run` for the instances that the cleanup left alive. (spec)
-- An instance that the safety net finds alive is leaked when its post behavior was to destroy it. (spec)
+- An instance that the safety net finds alive is not leaked, because in SCT leaked means only what the scheduled sweep finds. (review)
 - Report the instances that the provisioner terminates itself. (spec)
 - Ship the change as one pull request. (spec)
 - The facts builders live in a module with no cloud SDK import, because `sct.py` and the cost reporting must stay cheap to import. The node classes and the providers read the lifecycle through the same rules. (build)
