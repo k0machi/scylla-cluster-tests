@@ -164,22 +164,37 @@ The cost is reported when the instance goes away:
 - **SCT terminates the node** (a nemesis replacing it, a cluster shrink, or a node whose setup
   failed): hourly price × time since the node was created. The price is recorded before the
   node's first setup step, so a node that never comes up is reported too.
-- **The job's own cleanup stage terminates it** (`clean-resources --post-behavior`): price
-  read from the instance's tags × time since the cloud launched it. With the default
-  `execute_post_behavior: false` this is where every CI run's nodes end, so it is not marked
-  leaked.
+- **The job's own cleanup stage terminates it** (`clean-resources --post-behavior`): hourly
+  price × time since the cloud launched it. With the default `execute_post_behavior: false`
+  this is where every CI run's nodes end, so it is not marked leaked.
+- **The provisioner terminates it**: on a capacity error, an availability zone or region
+  fallback, or the sweep of an abandoned region, the provisioner reports the instances it
+  launched and gives up on, not leaked.
 - **The scheduled cloud sweep terminates or stops it** (`hydra-cleanup-cloud`): same
   calculation, reported as **leaked**. The sweep only reaches what a test failed to clean up.
 
-Cleanup runs in a different process from the test and sees only the cloud instance, which is
-why the price has to be written on it.
+The cleanup, the provisioner and the sweep run in other processes than the test and see only
+the cloud instance. They read the hourly price from its tags. An instance without the tags -
+for example one created by the `Provision Resources` stage of a pipeline that failed before the
+test started - is priced from what the cloud says about it: its instance type, its region and
+its lifecycle (spot or on-demand).
 
-An instance with no price tag (an unknown price, or one created before this existed) reports
-nothing, and Argus shows it as not reported rather than as zero.
+**Safety net.** The `Finish Argus Test Run` stage (`finish-argus-test-run`) lists the
+instances of the run that are still alive - a failed cleanup, a pipeline that never reached it,
+or nodes kept on purpose - and reports their cost up to that moment, not leaked: only the
+scheduled sweep reports leaked cost. Whatever terminates an instance later sends its final cost,
+which replaces this one. The SCT runner is not included. It logs a warning for each live
+instance, or info when the post behavior of its node type is `keep` or `keep-on-failure`.
+
+Argus keys cost items by name. An EC2 instance without a `NodeType` tag, such as an EKS worker,
+is not an SCT node and has no unique name, so its cost item is named after its instance id too.
+
+An instance whose type has no known price for its region and lifecycle reports nothing, and
+Argus shows it as not reported rather than as zero.
 
 On OCI, tags must be defined in the `sct` tag namespace before they can be set. After
 upgrading, run `sct.py prepare-regions -c oci` once per tenancy to create the two new keys.
-Until then, OCI nodes still report their cost when SCT terminates them, but cleanup cannot price them.
+Until then, OCI instances are priced from their shape and lifecycle instead of their tags.
 
 ## Accuracy
 

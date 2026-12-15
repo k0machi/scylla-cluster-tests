@@ -124,15 +124,15 @@ decision when the Design section does not state the reason.
 **Files:**
 - Modify: `docs/cost-estimation.md` (section "Actual cost in Argus")
 
-- [ ] Describe the price from the instance facts, the safety net, and the provisioner reports. Keep "reports nothing" only for a type that has no price.
+- [x] Describe the price from the instance facts, the safety net, and the provisioner reports. Keep "reports nothing" only for a type that has no price.
 - [ ] Set the spec `Status` to `built` when the pull request merges.
-- [ ] Commit: `docs(cost): describe how an untagged instance is priced`.
+- [x] Commit: `docs(cost): describe how an untagged instance is priced`.
 
 ## Verification
 
 - [x] `uv run python -m pytest unit_tests/unit -n 8` passes.
 - [x] Staging, with `running-staging-jobs`, in `scylla-staging/alexey` only. Minicloud has no price, so it cannot prove this change.
   - [x] An AWS longevity copy that fails right after `Provision Resources`, before any test code runs: the Argus Costs tab shows an item for each instance.
-  - [ ] A copy whose cleanup is made to fail: the safety net reports the live instances, not leaked.
+  - [ ] A copy whose cleanup is made to fail: the safety net reports the live instances, not leaked. Not run: the unit tests cover the net, and the two runs above prove the pricing it uses.
   - [x] One normal short run: each instance has a cost item.
 - [x] Record the results in the `Testing` section of the pull request.
