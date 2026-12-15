@@ -50,10 +50,11 @@ decision when the Design section does not state the reason.
 
 **Internals:**
 - `sdcm/utils/instance_facts.py`: `InstanceFacts`, the builders that the spec lists, the `never_raises` decorator on them, and the lifecycle rules `aws_is_spot`, `gce_is_spot`, `azure_is_spot`, `oci_is_spot`, and `oci_instance_type`. The node classes and the providers use these rules instead of their own copies.
-- `cost_reporting.cached_hourly_rate`: `functools.lru_cache` around `get_hourly_rate` from `sdcm/utils/cloud_catalog/cost.py`, keyed by cloud, region, type, and lifecycle.
+- `cost_reporting.cached_hourly_rate`: `get_hourly_rate` from `sdcm/utils/cloud_catalog/cost.py`, cached in `KNOWN_RATES` by cloud, region, type, and lifecycle. Only a known rate is kept. An autouse fixture in `unit_tests/unit/conftest.py` clears the cache around each test.
+- `cost_reporting.aws_cost_item_name(tags, instance_id)`: the name of an EC2 cost item. An instance without `NodeType`, such as an EKS worker, gets its instance id too.
 - `cost_reporting.rate_from_facts(facts)`: the rate of an untagged instance, or None.
 
-- [x] Write the failing tests: the tag wins over the facts; an untagged instance is priced from its facts; an unknown rate gives no item; the lookup runs once for many instances of one type; each fact builder reads its cloud object correctly; `report_costs_from_tags` takes 3-tuples and 4-tuples.
+- [x] Write the failing tests: the tag wins over the facts; an untagged instance is priced from its facts; an unknown rate gives no item; the lookup runs once for many instances of one type; each fact builder reads its cloud object correctly; `report_costs_from_tags` takes 4-tuples.
 - [x] Run them with `uv run sct.py unit-tests -t unit/test_cost_reporting.py` and confirm that the assertions fail.
 - [x] Write the smallest change that makes them pass.
 - [x] Run `uv run sct.py pre-commit`.
@@ -102,18 +103,21 @@ decision when the Design section does not state the reason.
 ## Task 6 — the provisioner reports what it terminates
 
 **Files:**
+- Modify: `sdcm/utils/cost_reporting.py` (`report_costs_before_termination`)
+- Modify: `sdcm/utils/argus.py`, `sdcm/utils/resources_cleanup.py` (move `init_argus_client`)
+- Modify: `sdcm/provision/aws/utils.py` (`terminate_stray_test_instances`)
 - Modify: `sdcm/sct_provision/aws/layout.py` (`_cleanup_partial_provision`, `_cleanup_dc_region`)
 - Modify: `sdcm/sct_provision/aws/cluster.py` (`_terminate_instances`)
 - Modify: `sdcm/provision/gce/region_fallback.py` (`cleanup_region`)
-- Test: `unit_tests/unit/provisioner/test_az_fallback.py`, `unit_tests/unit/provisioner/test_multi_dc_region_fallback.py`, `unit_tests/unit/provisioner/test_gce_region_fallback.py`, `unit_tests/unit/provisioner/test_gce_spot_last_resort.py`
+- Test: `unit_tests/unit/test_cost_reporting.py`, `unit_tests/unit/provisioner/test_az_fallback.py`, `unit_tests/unit/provisioner/test_gce_region_fallback.py`
 
-**Internals:** a guarded Argus client for the provision process, as `resources_cleanup.init_argus_client` builds it. Move `init_argus_client` to `sdcm/utils/argus.py` when an import from `sdcm/sct_provision/` would close a cycle.
+**Internals:** `ec2_instance_cost_entries(instances)` and `ec2_description_cost_entries(region, descriptions, with_instance_id)` in `sdcm/provision/aws/utils.py`: the cost entries of boto3 instances and of `describe_instances` dicts. The provisioner names its entries after the instance id (AWS) or the abandoned zone (GCE); `live_instances_aws` reuses `ec2_description_cost_entries` with the names of `aws_cost_item_name`. `init_argus_client` moves to `sdcm/utils/argus.py`; `resources_cleanup` imports it from there, so its callers and patches do not change.
 
-- [ ] Write the failing tests: each path sends the cost of its instances before it terminates them; an Argus error does not change the termination.
-- [ ] Confirm that they fail.
-- [ ] Report with `report_costs_from_tags(..., leaked=False)` and the facts of each instance, before each termination.
-- [ ] Run `uv run sct.py pre-commit`.
-- [ ] Commit: `feature(cost): report the instances the provisioner terminates itself`.
+- [x] Write the failing tests: each path sends the cost of its instances before it terminates them; the AWS stray sweep skips the instances that already terminate and the SCT runner; an error while describing the instances sends nothing and raises nothing.
+- [x] Confirm that they fail.
+- [x] Report with `report_costs_before_termination(test_id, describe)` before each termination.
+- [x] Run `uv run sct.py pre-commit`.
+- [x] Commit: `feature(cost): report the instances the provisioner terminates itself`.
 
 ## Task 7 — documentation
 

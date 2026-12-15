@@ -70,11 +70,12 @@ a later report of the same instance replaces the earlier one.
 |---|---|
 | The instance has no price tag and its type has no price | Send no cost item for it |
 | The rate lookup fails | `get_hourly_rate` returns an unknown rate; send no cost item |
-| An instance is alive at finish, whatever its post behavior | Send its cost so far, not leaked |
+| An instance is alive at finish, whatever its post behavior | Send its cost so far, not leaked. Log a warning, or info when its post behavior is `keep` or `keep-on-failure` |
 | An Azure resource group is being deleted at finish | Skip its VMs: the cleanup has sent their cost |
 | A live instance at finish is the SCT runner | Skip it |
 | Argus or the cloud API fails during the safety net | Log a warning; the stage result does not change |
-| The provisioner terminates its own partial instances | Send their cost first; a failure of the report does not stop the termination |
+| The provisioner terminates its own partial instances | Send their cost first, named after the instance id (AWS) or the zone (GCE); a failure of the report does not stop the termination |
+| An EC2 instance has no `NodeType` tag, as an EKS worker | Name its cost item after its instance id too, in every report |
 
 ## Contracts
 
@@ -113,7 +114,7 @@ class InstanceFacts:
     is_spot: bool
 
 
-def aws_instance_facts(region: str, instance: dict | Any) -> InstanceFacts | None: ...
+def aws_instance_facts(region: str, instance: dict) -> InstanceFacts | None: ...
 def aws_resource_facts(instance: Any) -> InstanceFacts | None: ...
 def gce_instance_facts(instance: Any) -> InstanceFacts | None: ...
 def azure_vm_facts(v_m: Any) -> InstanceFacts | None: ...
@@ -139,6 +140,13 @@ def report_costs_from_tags(
                         | tuple[str, dict[str, str] | None, datetime | str | None, InstanceFacts | None]],
     leaked: bool,
 ) -> bool: ...
+
+
+def report_costs_before_termination(
+    test_id: str | None,
+    describe: Callable[[], Iterable[tuple[str, dict[str, str] | None, datetime | str | None, InstanceFacts | None]]],
+) -> bool:
+    """Send the cost of instances the provisioner is about to terminate, not leaked. Never raises."""
 ```
 
 `sdcm/utils/resources_cleanup.py`:
@@ -183,3 +191,7 @@ None
 - Ship the change as one pull request. (spec)
 - The facts builders live in a module with no cloud SDK import, because `sct.py` and the cost reporting must stay cheap to import. The node classes and the providers read the lifecycle through the same rules. (build)
 - A facts builder never raises, because a cleanup calls it right after a deletion. (build)
+- `init_argus_client` moves to `sdcm/utils/argus.py`, so the provisioner opens a guarded Argus client without importing the cleanup module. (build)
+- The abandoned-region sweep of AWS reports only the instances that do not terminate yet, because the others sent their cost when they were terminated. (build)
+- A cost item for an instance the provisioner gives up on carries the instance id (AWS) or the abandoned zone (GCE), because a zone or region fallback re-creates the nodes under the same names and Argus keys cost items by name. (review)
+- A cost item for an EC2 instance without a `NodeType` tag carries the instance id, because all the EKS workers of a run have the name `SCT`. (review)

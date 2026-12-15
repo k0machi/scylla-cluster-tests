@@ -36,6 +36,7 @@ from sdcm.utils.cost_reporting import (
     price_tags,
     rate_from_tags,
     report_cost_items,
+    report_costs_before_termination,
     report_costs_from_tags,
     report_estimated_cost,
 )
@@ -543,3 +544,51 @@ def test_the_scheduled_sweep_prices_an_untagged_instance_from_its_facts(monkeypa
     [item] = client.items
     assert (item.name, item.pricing_tier, item.leaked) == ("db-1", "spot", True)
     assert item.cost == pytest.approx(1.0, rel=1e-3)
+
+
+# --- the provisioner reports what it terminates itself ------------------------------------
+
+
+@pytest.fixture(name="provisioner_argus")
+def fixture_provisioner_argus(monkeypatch):
+    """Patch the Argus client the provisioner's cost report opens; yield the fake client and the opens."""
+    client = _FakeArgus()
+    opened = []
+
+    def open_client(test_id):
+        opened.append(test_id)
+        return client
+
+    monkeypatch.setattr("sdcm.utils.cost_reporting.init_argus_client", open_client)
+    return client, opened
+
+
+def test_the_provisioner_reports_the_instances_it_terminates_as_not_leaked(provisioner_argus):
+    """The entries the provisioner describes are priced against its run, not leaked."""
+    client, opened = provisioner_argus
+    tags = {"NodeType": "scylla-db", **price_tags(_rate(1.0))}
+    assert report_costs_before_termination("test-id", lambda: [("db-1", tags, START, None)]) is True
+    assert opened == ["test-id"]
+    assert [(item.name, item.leaked) for item in client.items] == [("db-1", False)]
+
+
+def test_the_provisioner_report_never_raises_into_a_termination(provisioner_argus):
+    """An error while describing the instances is logged; nothing is sent and nothing is raised."""
+    client, opened = provisioner_argus
+
+    def describe():
+        raise RuntimeError("instance does not exist")
+
+    assert report_costs_before_termination("test-id", describe) is False
+    assert (opened, client.items) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "test_id, entries",
+    [pytest.param(None, [("db-1", {}, START, None)], id="no-test-id"), pytest.param("test-id", [], id="no-instance")],
+)
+def test_the_provisioner_report_opens_no_client_with_nothing_to_send(provisioner_argus, test_id, entries):
+    """With no run to report to, or no instance to report, no Argus client is opened."""
+    _, opened = provisioner_argus
+    assert report_costs_before_termination(test_id, lambda: entries) is False
+    assert opened == []

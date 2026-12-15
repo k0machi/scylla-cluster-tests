@@ -170,6 +170,15 @@ def test_live_instances_aws_lists_every_region_of_the_run():
     ]
 
 
+def test_live_instances_aws_names_an_instance_that_is_not_an_sct_node_after_its_id():
+    """An instance without NodeType, such as an EKS worker named SCT, gets its instance id in its name."""
+    worker = {**aws_instance("SCT", "unused"), "InstanceId": "i-0w1", "Tags": [{"Key": "Name", "Value": "SCT"}]}
+    with patch.object(resources_cleanup, "list_instances_aws", return_value={"eu-north-1": [worker]}):
+        assert live_instances_aws(TEST_ID, ["eu-north-1"]) == [
+            ("SCT (i-0w1)", {"Name": "SCT"}, LAUNCHED_AT, InstanceFacts("aws", "eu-north-1", "i4i.large", False))
+        ]
+
+
 @pytest.mark.parametrize(
     "status, live",
     [("RUNNING", True), ("STAGING", True), ("PROVISIONING", True), ("STOPPING", False), ("TERMINATED", False)],

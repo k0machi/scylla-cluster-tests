@@ -16,7 +16,6 @@ from __future__ import absolute_import, annotations
 import ipaddress
 import logging
 import os
-import tempfile
 import time
 from collections import defaultdict
 from contextlib import contextmanager
@@ -36,15 +35,13 @@ from sdcm.provision.aws.capacity_reservation import SCTCapacityReservation
 from sdcm.provision.aws.constants import EC2_FLEET_LAUNCH_TEMPLATE_PREFIX
 from sdcm.provision.aws.dedicated_host import SCTDedicatedHosts
 from sdcm.provision.aws.emr_provisioner import list_emr_clusters
+from sdcm.provision.aws.utils import ec2_description_cost_entries
 from sdcm.provision.azure.provisioner import AzureProvisioner
 from sdcm.provision.oci.constants import TAG_NAMESPACE
 from sdcm.remote import RemoteCmdRunnerBase
 from sdcm.sct_config import AWS_SUPPORTED_REGIONS
 from sdcm.utils.argus import (
-    ArgusError,
-    ReplayOnlyArgusSCTClient,
-    get_argus_client,
-    get_argus_use_tunnel_from_env,
+    init_argus_client,
     terminate_resource_in_argus,
 )
 from sdcm.utils.aws_kms import AwsKms
@@ -96,22 +93,6 @@ from sdcm.utils.parallel_object import ParallelObject
 from sdcm.xcloud.api_client import ScyllaCloudAPIClient, ScyllaCloudAPIError
 
 LOGGER = logging.getLogger("utils")
-
-
-def init_argus_client(test_id: str, use_tunnel: bool | None = None, log_dir: str | None = None):
-    if use_tunnel is None:
-        use_tunnel = get_argus_use_tunnel_from_env()
-    try:
-        argus_client = get_argus_client(run_id=test_id, use_tunnel=use_tunnel, log_dir=log_dir)
-    except ArgusError as exc:
-        LOGGER.warning("Unable to initialize Argus: %s", exc.message)
-        # Fall back to replay-only mode so all intended API calls are still
-        # captured to the replay log instead of being silently mocked away.
-        argus_client = ReplayOnlyArgusSCTClient(
-            run_id=test_id,
-            log_dir=log_dir or tempfile.gettempdir(),
-        )
-    return argus_client
 
 
 def aws_regions_to_clean(config) -> list[str] | None:
@@ -1072,15 +1053,14 @@ def live_instances_aws(test_id: str, regions: list[str] | None) -> list[LiveInst
             instances_by_region |= list_instances_aws(tags_dict=tags_dict, region_name=region, group_as_region=True)
     else:
         instances_by_region = list_instances_aws(tags_dict=tags_dict, group_as_region=True)
-    live = []
-    for region, instances in instances_by_region.items():
-        for instance in instances:
-            if instance.get("State", {}).get("Name") not in ("pending", "running"):
-                continue
-            tags = aws_tags_to_dict(instance.get("Tags"))
-            name = tags.get("Name", instance.get("InstanceId"))
-            live.append((name, tags, instance.get("LaunchTime"), aws_instance_facts(region, instance)))
-    return live
+    return [
+        entry
+        for region, instances in instances_by_region.items()
+        for entry in ec2_description_cost_entries(
+            region,
+            [instance for instance in instances if instance.get("State", {}).get("Name") in ("pending", "running")],
+        )
+    ]
 
 
 def live_instances_gce(test_id: str, projects: list[str]) -> list[LiveInstance]:

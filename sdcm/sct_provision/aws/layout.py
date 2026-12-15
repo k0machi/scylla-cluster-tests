@@ -38,11 +38,12 @@ from sdcm.provision.aws.region_fallback import (
     switch_dc_region,
     switch_region,
 )
-from sdcm.provision.aws.utils import cleanup_abandoned_region, ec2_clients
+from sdcm.provision.aws.utils import cleanup_abandoned_region, ec2_clients, ec2_instance_cost_entries
 from sdcm.provision.common.fallback import is_az_fallback_enabled, is_region_fallback_enabled
 from sdcm.sct_provision.aws.cluster import DBCluster, LoaderCluster, MonitoringCluster, OracleDBCluster, PlacementGroup
 from sdcm.sct_provision.common.layout import SCTProvisionLayout
 from sdcm.test_config import TestConfig
+from sdcm.utils.cost_reporting import report_costs_before_termination
 
 LOGGER = logging.getLogger(__name__)
 
@@ -353,16 +354,21 @@ class SCTProvisionAWSLayout(SCTProvisionLayout, cluster_backend="aws"):
                 continue
 
             instance_ids = []
+            terminating = []
             for inst in provisioned:
                 if self._instance_region(inst) != region:
                     continue
                 instance_id = getattr(inst, "instance_id", None) or getattr(inst, "id", None)
                 if instance_id:
                     instance_ids.append(instance_id)
+                    terminating.append(inst)
 
             if instance_ids:
                 LOGGER.info(
                     "Terminating %d partial instance(s) in abandoned DC %s: %s", len(instance_ids), region, instance_ids
+                )
+                report_costs_before_termination(
+                    self._test_config.test_id(), lambda: ec2_instance_cost_entries(terminating)
                 )
                 try:
                     ec2_clients[region].terminate_instances(InstanceIds=instance_ids)
@@ -426,6 +432,7 @@ class SCTProvisionAWSLayout(SCTProvisionLayout, cluster_backend="aws"):
         region, so terminate per-region rather than against a single hardcoded region.
         """
         instance_ids_by_region: dict[str, list[str]] = {}
+        terminating = []
         for prop in _CLUSTER_CACHED_PROPS:
             if (cluster_obj := self.__dict__.get(prop)) is None:
                 continue
@@ -437,9 +444,12 @@ class SCTProvisionAWSLayout(SCTProvisionLayout, cluster_backend="aws"):
                         LOGGER.warning("Cannot determine region for instance %s; skipping cleanup", instance_id)
                     continue
                 instance_ids_by_region.setdefault(region, []).append(instance_id)
+                terminating.append(instance)
 
         if not instance_ids_by_region:
             return
+
+        report_costs_before_termination(self._test_config.test_id(), lambda: ec2_instance_cost_entries(terminating))
 
         for region, instance_ids in instance_ids_by_region.items():
             LOGGER.info(

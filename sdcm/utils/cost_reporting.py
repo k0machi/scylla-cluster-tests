@@ -28,11 +28,12 @@ cost from there would close a cycle.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 
 from argus.client.sct.client import ArgusSCTClient
 from argus.client.types import CostItem
+from sdcm.utils.argus import init_argus_client
 from sdcm.utils.cloud_catalog.cost import InstanceRate, RunCostEstimate, get_hourly_rate
 from sdcm.utils.instance_facts import InstanceFacts
 
@@ -271,3 +272,27 @@ def report_costs_from_tags(
         LOGGER.warning("Could not price instances for Argus", exc_info=True)
         return False
     return report_cost_items(client, items)
+
+
+def report_costs_before_termination(
+    test_id: str | None,
+    describe: Callable[[], Iterable[InstanceCostEntry]],
+) -> bool:
+    """Send the cost of instances the provisioner is about to terminate, as not leaked. Never raises.
+
+    The provisioner terminates its own partial instances on a capacity error and during a zone or
+    region fallback, outside any cleanup. `describe` builds their `(name, tags, launch_time, facts)`
+    entries; it runs inside the guard, because reading a cloud object can fail, and a cost report
+    must never stop a termination. Returns whether anything was sent.
+    """
+    if not test_id:
+        return False
+    try:
+        instances = list(describe())
+        if not instances:
+            return False
+        client = init_argus_client(test_id)
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("Could not price the instances the provisioner terminates", exc_info=True)
+        return False
+    return report_costs_from_tags(client, instances, leaked=False)

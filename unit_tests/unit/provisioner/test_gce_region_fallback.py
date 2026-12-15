@@ -12,6 +12,8 @@
 # Copyright (c) 2026 ScyllaDB
 
 import os
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,12 +24,14 @@ from sdcm.provision.gce.constants import SUPPORTED_GCE_REGIONS
 from sdcm.provision.gce.zone_resolver import GceAZResolver
 from sdcm.provision.provisioner import (
     InstanceConfigurationError,
+    PricingModel,
     ProvisionError,
     ProvisionUnrecoverableError,
     ZoneResourcesExhaustedError,
 )
 from sdcm.sct_provision.instances_provider import provision_sct_resources
 from sdcm.tester import ClusterTester, CriticalTestFailure
+from sdcm.utils.instance_facts import InstanceFacts
 from unit_tests.lib.dot_dict import DotDict
 
 CAPACITY_MSG = "Operation failed: ZONE_RESOURCE_POOL_EXHAUSTED"
@@ -1005,3 +1009,38 @@ def test_legacy_region_fallback_delegates_to_router():
     assert kwargs["error_factory"] is CriticalTestFailure
     assert kwargs["network_name"] == "qa-vpc"
     assert "region_candidates" not in kwargs  # router resolves candidates internally
+
+
+LAUNCHED_AT = datetime(2026, 12, 15, 8, 0, tzinfo=UTC)
+
+
+def test_cleanup_region_reports_the_cost_before_deleting():
+    """The instances of an abandoned GCE zone are priced, named after it, before the provisioner deletes them."""
+    v_m = SimpleNamespace(
+        name="db-1",
+        tags={"nodetype": "scylla-db"},
+        creation_time=LAUNCHED_AT,
+        region="us-east1",
+        instance_type="n2-highmem-8",
+        pricing_model=PricingModel.SPOT,
+    )
+    calls = MagicMock()
+    provisioner = MagicMock(region="us-east1", zone="us-east1-b")
+    provisioner.list_instances.return_value = [v_m]
+    calls.attach_mock(provisioner.cleanup, "cleanup")
+    with (
+        patch.object(rf.GceProvisioner, "discover_regions", return_value=[provisioner]),
+        patch.object(rf, "report_costs_before_termination", calls.report),
+    ):
+        rf.cleanup_region("test-id", "us-east1", network_name="qa-vpc")
+    assert [name for name, *_ in calls.mock_calls] == ["report", "cleanup"]
+    test_id, describe = calls.report.call_args.args
+    assert test_id == "test-id"
+    assert describe() == [
+        (
+            "db-1 (us-east1-b)",
+            {"nodetype": "scylla-db"},
+            LAUNCHED_AT,
+            InstanceFacts("gce", "us-east1", "n2-highmem-8", True),
+        )
+    ]

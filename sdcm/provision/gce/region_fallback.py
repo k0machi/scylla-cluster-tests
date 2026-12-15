@@ -37,6 +37,8 @@ from sdcm.provision.gce.capacity_errors import is_zone_capacity_error
 from sdcm.provision.gce.provisioner import GceProvisioner
 from sdcm.provision.gce.zone_resolver import GceAZResolver
 from sdcm.provision.provisioner import ProvisionError, ZeroQuotaError, ZoneResourcesExhaustedError
+from sdcm.utils.cost_reporting import report_costs_before_termination
+from sdcm.utils.instance_facts import vm_instance_facts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -196,6 +198,15 @@ def cleanup_region(
         if provisioner.region != region:
             continue
         LOGGER.info("Region fallback: cleaning up abandoned GCE resources in %s (zone %s)", region, provisioner.zone)
+        report_costs_before_termination(
+            test_id,
+            # Named after the abandoned zone: a zone retry or a relocation re-creates the same names,
+            # and Argus keys cost items by name, so the next attempt's cost would replace this one.
+            lambda provisioner=provisioner: [
+                (f"{v_m.name} ({provisioner.zone})", v_m.tags, v_m.creation_time, vm_instance_facts("gce", v_m))
+                for v_m in provisioner.list_instances()
+            ],
+        )
         try:
             # wait=True is essential: instance names are not region-scoped, so a relocation recreates
             # the same names in the new region. Deletion must fully complete before we retry there,

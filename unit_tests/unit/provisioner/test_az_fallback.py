@@ -12,6 +12,7 @@
 # Copyright (c) 2026 ScyllaDB
 
 import os
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -29,8 +30,10 @@ from sdcm.provision.aws.capacity_errors import (
     RegionAMINotFoundError,
 )
 from sdcm.provision.aws.region_fallback import cleanup_region, switch_region
+from sdcm.sct_provision.aws.cluster import DBCluster
 from sdcm.sct_provision.aws.layout import SCTProvisionAWSLayout
 from sdcm.tester import ClusterTester
+from sdcm.utils.instance_facts import InstanceFacts
 from unit_tests.lib.dot_dict import DotDict
 
 
@@ -755,3 +758,127 @@ def test_upfront_spot_relocation_never_fails_provisioning(failure):
         layout._relocate_to_preferred_spot_region()
 
     assert params.region_names == ["us-east-1"], "the configured region must survive a failed relocation"
+
+
+# ------------------------------------------- the cost of what the provisioner terminates
+
+LAUNCHED_AT = datetime(2026, 12, 15, 8, 0, tzinfo=UTC)
+
+
+def costed_instance(instance_id: str, region: str, name: str) -> SimpleNamespace:
+    """A boto3-like on-demand EC2 instance the provisioner launched, with what its cost report reads."""
+    return SimpleNamespace(
+        id=instance_id,
+        instance_id=instance_id,
+        tags=[{"Key": "Name", "Value": name}],
+        launch_time=LAUNCHED_AT,
+        instance_type="i4i.large",
+        instance_lifecycle=None,
+        meta=SimpleNamespace(client=SimpleNamespace(meta=SimpleNamespace(region_name=region))),
+    )
+
+
+def cost_entry(instance_id: str, name: str, region: str = "us-east-1") -> tuple:
+    """The cost entry of `costed_instance(instance_id, region, name)`, named after its instance id."""
+    return (f"{name} ({instance_id})", {"Name": name}, LAUNCHED_AT, InstanceFacts("aws", region, "i4i.large", False))
+
+
+@pytest.fixture(name="costed_layout")
+def fixture_costed_layout():
+    """A layout of run test-id-123 whose DB cluster launched db-1 in us-east-1 and db-2 in eu-west-1."""
+    layout = SCTProvisionAWSLayout(_make_layout_params(region_name="us-east-1 eu-west-1"))
+    layout.__dict__["_test_config"] = SimpleNamespace(test_id=lambda: "test-id-123")
+    layout.__dict__["db_cluster"] = SimpleNamespace(
+        _provisioned_instances=[
+            costed_instance("i-aaa", "us-east-1", "db-1"),
+            costed_instance("i-bbb", "eu-west-1", "db-2"),
+        ]
+    )
+    return layout
+
+
+def test_cleanup_partial_provision_reports_the_cost_before_terminating(costed_layout):
+    """The partial instances of a failed provisioning are priced, named after their ids, before they are terminated."""
+    calls, us_client, eu_client = MagicMock(), MagicMock(), MagicMock()
+    calls.attach_mock(us_client.terminate_instances, "us_terminate")
+    calls.attach_mock(eu_client.terminate_instances, "eu_terminate")
+    with (
+        patch.dict("sdcm.sct_provision.aws.layout.ec2_clients", {"us-east-1": us_client, "eu-west-1": eu_client}),
+        patch("sdcm.sct_provision.aws.layout.report_costs_before_termination", calls.report),
+    ):
+        costed_layout._cleanup_partial_provision()
+    assert [name for name, *_ in calls.mock_calls] == ["report", "us_terminate", "eu_terminate"]
+    test_id, describe = calls.report.call_args.args
+    assert test_id == "test-id-123"
+    assert describe() == [cost_entry("i-aaa", "db-1"), cost_entry("i-bbb", "db-2", "eu-west-1")]
+
+
+def test_cleanup_dc_region_reports_the_cost_of_that_region_before_terminating(costed_layout):
+    """The partial instances of an abandoned DC are priced before they are terminated, and only those."""
+    calls, us_client = MagicMock(), MagicMock()
+    calls.attach_mock(us_client.terminate_instances, "us_terminate")
+    with (
+        patch.dict("sdcm.sct_provision.aws.layout.ec2_clients", {"us-east-1": us_client}),
+        patch("sdcm.sct_provision.aws.layout.report_costs_before_termination", calls.report),
+        patch("sdcm.sct_provision.aws.layout.cleanup_abandoned_region"),
+    ):
+        costed_layout._cleanup_dc_region("us-east-1")
+    assert [name for name, *_ in calls.mock_calls] == ["report", "us_terminate"]
+    test_id, describe = calls.report.call_args.args
+    assert test_id == "test-id-123"
+    assert describe() == [cost_entry("i-aaa", "db-1")]
+
+
+def test_an_az_fallback_reports_the_cost_before_terminating():
+    """The instances an AZ fallback gives up on are priced before they are terminated."""
+    calls = MagicMock()
+    instances = [costed_instance("i-aaa", "us-east-1", "db-1")]
+    with (
+        patch("sdcm.sct_provision.aws.cluster.report_costs_before_termination", calls.report),
+        patch("sdcm.sct_provision.aws.cluster.terminate_instances_by_id", calls.terminate),
+    ):
+        DBCluster._terminate_instances(SimpleNamespace(test_id="test-id-123"), "us-east-1", instances)
+    assert [name for name, *_ in calls.mock_calls] == ["report", "terminate"]
+    calls.terminate.assert_called_once_with(region_name="us-east-1", instance_ids=["i-aaa"])
+    test_id, describe = calls.report.call_args.args
+    assert test_id == "test-id-123"
+    assert describe() == [cost_entry("i-aaa", "db-1")]
+
+
+def test_the_stray_sweep_reports_only_the_instances_it_ends():
+    """The stray sweep prices what still runs; a terminating instance kept its cost and the runner is skipped."""
+
+    def described(instance_id: str, name: str, state: str, node_type: str = "scylla-db") -> dict:
+        return {
+            "InstanceId": instance_id,
+            "InstanceType": "i4i.large",
+            "LaunchTime": LAUNCHED_AT,
+            "State": {"Name": state},
+            "Tags": [{"Key": "Name", "Value": name}, {"Key": "NodeType", "Value": node_type}],
+        }
+
+    instances = [
+        described("i-aaa", "db-1", "running"),
+        described("i-bbb", "db-2", "shutting-down"),
+        described("i-ccc", "runner", "running", node_type="sct-runner"),
+    ]
+    calls, ec2_client = MagicMock(), MagicMock()
+    calls.attach_mock(ec2_client.terminate_instances, "terminate")
+    with (
+        patch.object(aws_utils, "list_instances_aws", return_value={"us-east-1": instances}),
+        patch.dict(aws_utils.ec2_clients, {"us-east-1": ec2_client}),
+        patch.object(aws_utils, "report_costs_before_termination", calls.report),
+    ):
+        aws_utils.terminate_stray_test_instances("test-id-123", "us-east-1")
+    assert [name for name, *_ in calls.mock_calls] == ["report", "terminate"]
+    ec2_client.terminate_instances.assert_called_once_with(InstanceIds=["i-aaa", "i-bbb"])
+    test_id, describe = calls.report.call_args.args
+    assert test_id == "test-id-123"
+    assert describe() == [
+        (
+            "db-1 (i-aaa)",
+            {"Name": "db-1", "NodeType": "scylla-db"},
+            LAUNCHED_AT,
+            InstanceFacts("aws", "us-east-1", "i4i.large", False),
+        )
+    ]

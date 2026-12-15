@@ -58,6 +58,8 @@ from sdcm.provision.aws.constants import (
 )
 from sdcm.provision.common.provisioner import TagsType
 from sdcm.utils.common import aws_tags_to_dict, list_instances_aws
+from sdcm.utils.cost_reporting import InstanceCostEntry, aws_cost_item_name, report_costs_before_termination
+from sdcm.utils.instance_facts import aws_instance_facts, aws_resource_facts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -767,6 +769,47 @@ def create_cluster_placement_groups_aws(name: str, tags: dict, region=None, dry_
     return result
 
 
+def ec2_instance_cost_entries(instances: list) -> list[InstanceCostEntry]:
+    """The cost entries of boto3 EC2 instances the provisioner gives up on, each named after its instance id.
+
+    A fallback re-creates its nodes under the same names, and Argus keys cost items by name: the
+    final cost of the replacement node would replace the cost of the abandoned instance.
+    """
+    entries = []
+    for instance in instances:
+        tags = aws_tags_to_dict(instance.tags)
+        entries.append(
+            (abandoned_cost_item_name(tags, instance.id), tags, instance.launch_time, aws_resource_facts(instance))
+        )
+    return entries
+
+
+def abandoned_cost_item_name(tags: dict[str, str], instance_id: str) -> str:
+    """The cost item name of an instance the provisioner gives up on: its name and its instance id."""
+    name = tags.get("Name")
+    return f"{name} ({instance_id})" if name else instance_id
+
+
+def ec2_description_cost_entries(
+    region: str, descriptions: list[dict], with_instance_id: bool = False
+) -> list[InstanceCostEntry]:
+    """The cost entries of EC2 instances as `describe_instances` lists them, named by `aws_cost_item_name`.
+
+    `with_instance_id` names each entry after its instance id too, for an instance the provisioner
+    gives up on; see `ec2_instance_cost_entries`.
+    """
+    entries = []
+    for description in descriptions:
+        tags = aws_tags_to_dict(description.get("Tags"))
+        instance_id = description.get("InstanceId")
+        if with_instance_id:
+            name = abandoned_cost_item_name(tags, instance_id)
+        else:
+            name = aws_cost_item_name(tags, instance_id)
+        entries.append((name, tags, description.get("LaunchTime"), aws_instance_facts(region, description)))
+    return entries
+
+
 def cleanup_abandoned_region(test_id: str, region: str) -> None:
     """Cleanup for a region abandoned by region fallback.
 
@@ -792,14 +835,21 @@ def terminate_stray_test_instances(test_id: str, region: str) -> None:
         instances = list_instances_aws(tags_dict={"TestId": test_id}, region_name=region, group_as_region=True).get(
             region, []
         )
-        instance_ids = [
-            inst["InstanceId"]
-            for inst in instances
-            if aws_tags_to_dict(inst.get("Tags")).get("NodeType") != "sct-runner"
-        ]
+        strays = [inst for inst in instances if aws_tags_to_dict(inst.get("Tags")).get("NodeType") != "sct-runner"]
+        instance_ids = [inst["InstanceId"] for inst in strays]
 
         if not instance_ids:
             return
+        # The listing includes the instances that already terminate, such as the partial instances a
+        # fallback has just terminated: their cost was sent then, and re-pricing it would replace it.
+        report_costs_before_termination(
+            test_id,
+            lambda: ec2_description_cost_entries(
+                region,
+                [inst for inst in strays if inst.get("State", {}).get("Name") not in ("shutting-down", "terminated")],
+                with_instance_id=True,
+            ),
+        )
         LOGGER.info("Terminating %d stray instance(s) in %s: %s", len(instance_ids), region, instance_ids)
         ec2_clients[region].terminate_instances(InstanceIds=instance_ids)
     except Exception as exc:  # noqa: BLE001

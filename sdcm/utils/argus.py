@@ -155,6 +155,23 @@ def get_argus_client(
     return argus_client
 
 
+def init_argus_client(test_id: str, use_tunnel: bool | None = None, log_dir: str | None = None) -> ArgusSCTClient:
+    """An Argus client for the run, or a replay-only one when Argus cannot be reached."""
+    if use_tunnel is None:
+        use_tunnel = get_argus_use_tunnel_from_env()
+    try:
+        argus_client = get_argus_client(run_id=test_id, use_tunnel=use_tunnel, log_dir=log_dir)
+    except ArgusError as exc:
+        LOGGER.warning("Unable to initialize Argus: %s", exc.message)
+        # Fall back to replay-only mode so all intended API calls are still
+        # captured to the replay log instead of being silently mocked away.
+        argus_client = ReplayOnlyArgusSCTClient(
+            run_id=test_id,
+            log_dir=log_dir or tempfile.gettempdir(),
+        )
+    return argus_client
+
+
 def terminate_resource_in_argus(client: ArgusSCTClient, resource_name: str):
     try:
         client.terminate_resource(name=resource_name, reason="clean-resources: Graceful Termination")

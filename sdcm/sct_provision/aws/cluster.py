@@ -27,6 +27,7 @@ from sdcm.provision.aws.instance_parameters import AWSInstanceParams
 from sdcm.provision.aws.provisioner import AWSInstanceProvisioner
 from sdcm.provision.aws.utils import (
     create_cluster_placement_groups_aws,
+    ec2_instance_cost_entries,
     terminate_instances_by_id,
 )
 from sdcm.provision.common.provision_plan import ProvisionPlan
@@ -45,6 +46,7 @@ from sdcm.sct_provision.aws.instance_parameters_builder import (
 from sdcm.sct_provision.aws.user_data import AWSInstanceUserDataBuilder, ScyllaUserDataBuilder
 from sdcm.test_config import TestConfig
 from sdcm.utils.cloud_backends import instance_provision_for
+from sdcm.utils.cost_reporting import report_costs_before_termination
 
 LOGGER = logging.getLogger(__name__)
 
@@ -488,9 +490,9 @@ class DBCluster(ClusterBase):
         yield configured
         yield from AZResolver(self.params).spill_over_az_letters(region, self._instance_type)
 
-    @staticmethod
-    def _terminate_instances(region: str, instances: list) -> None:
+    def _terminate_instances(self, region: str, instances: list) -> None:
         if instances:
+            report_costs_before_termination(str(self.test_id), lambda: ec2_instance_cost_entries(instances))
             terminate_instances_by_id(region_name=region, instance_ids=[instance.instance_id for instance in instances])
 
 
